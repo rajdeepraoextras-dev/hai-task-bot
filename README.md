@@ -210,7 +210,10 @@ A red/green board across **every PR you author**, not just the tasks you
 currently hold: open, recently merged and recently closed, each with its GitHub
 Actions check runs, filters, labels, ETA estimates and flip alerts.
 
-The page comes from the `pr-pipeline-monitor` repo and is served here unmodified.
+The page is **fetched live from `pr-pipeline-monitor@main`** (10 minute cache,
+stale-while-revalidate), so edits you push to that repo appear here without
+touching this one. `src/web/pr-monitor.html` is the fallback used when GitHub is
+unreachable, the token is missing, or the response does not look like the page.
 It was written to run either on Vercel with a PAT in an env var, or locally off a
 `data.json` snapshot rebuilt by a python loop every 60 seconds. Neither is needed:
 this bot is already running, already authenticated through the `gh` CLI, and

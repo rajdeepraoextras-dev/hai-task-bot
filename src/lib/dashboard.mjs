@@ -6,17 +6,9 @@ import { STATE_PATH, LOG_PATH, DATA_DIR, CONFIG_PATH } from './paths.mjs';
 import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
 import { getCiFor, refreshCi } from './github.mjs';
-import { buildPrs, warmPrs, getLabels, putLabels } from './prs.mjs';
-import { fileURLToPath } from 'node:url';
+import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 
 const LOCK_PATH = path.join(DATA_DIR, 'claim.lock');
-const PR_PAGE_PATH = fileURLToPath(new URL('../web/pr-monitor.html', import.meta.url));
-let prPageCache = null;
-async function prPage() {
-  if (prPageCache) return prPageCache;
-  prPageCache = await readFile(PR_PAGE_PATH, 'utf8');
-  return prPageCache;
-}
 const TASK_URL = (id) => `https://ai.joinhandshake.com/annotations/fellow/task/${id}/continue`;
 
 function localDayKey(ms) {
@@ -446,7 +438,7 @@ export function startDashboard(config) {
       // so no separate server, python refresh loop or browser PAT is needed.
       if (url.pathname === '/prs' || url.pathname === '/prs/') {
         res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
-        res.end(await prPage());
+        res.end(await getPrPage(config));
         return;
       }
 

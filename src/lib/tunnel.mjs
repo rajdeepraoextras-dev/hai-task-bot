@@ -37,7 +37,8 @@ export function startTunnel(config) {
     return null;
   }
 
-  const bin = config.tunnel.cloudflaredPath || 'cloudflared';
+  const bin =
+    config.tunnel.cloudflaredPath || (process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
   let child = null;
   let stopping = false;
   let lastUrl = null;
@@ -59,7 +60,9 @@ export function startTunnel(config) {
     if (stopping) return;
     child = spawn(bin, ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'], {
       windowsHide: true,
-      shell: process.platform === 'win32', // resolve cloudflared.exe via PATH
+      // No shell: shell:true concatenates args rather than escaping them
+      // (DEP0190). Name the .exe so PATH resolution still works on Windows.
+      shell: false,
     });
 
     const onData = (buf) => {

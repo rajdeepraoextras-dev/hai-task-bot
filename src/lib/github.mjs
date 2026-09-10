@@ -22,22 +22,32 @@ const API = 'https://api.github.com';
 const cache = new Map(); // repo -> { at, data, error }
 let refreshing = false;
 let token = null;
-let tokenTried = false;
+let tokenPromise = null;
 
 /** Personal access token: config first, otherwise borrow the gh CLI's. */
 export async function ghToken(config) {
   if (config?.githubToken) return config.githubToken;
-  if (token || tokenTried) return token;
-  tokenTried = true;
-  try {
-    const { stdout } = await execFileP('gh', ['auth', 'token'], { shell: process.platform === 'win32' });
-    token = stdout.trim() || null;
-    if (!token) log('github: gh auth token returned nothing');
-  } catch (e) {
-    log('github: no token available (install/auth the gh CLI, or set githubToken)', String(e).slice(0, 120));
-    token = null;
+  if (token) return token;
+  // Memoise the PROMISE, not a "tried" flag. Setting a flag before the await
+  // let a second concurrent caller (the page fetch racing the PR warm at
+  // startup) sail past and receive null.
+  if (!tokenPromise) {
+    tokenPromise = (async () => {
+      try {
+        // Name the .exe explicitly on Windows rather than going through a shell:
+        // shell:true concatenates args instead of escaping them (DEP0190).
+        const bin = process.platform === 'win32' ? 'gh.exe' : 'gh';
+        const { stdout } = await execFileP(bin, ['auth', 'token']);
+        token = stdout.trim() || null;
+        if (!token) log('github: gh auth token returned nothing');
+      } catch (e) {
+        log('github: no token available (install/auth the gh CLI, or set githubToken)', String(e).slice(0, 120));
+        token = null;
+      }
+      return token;
+    })();
   }
-  return token;
+  return tokenPromise;
 }
 
 /** "https://github.com/owner/name" (or .git / trailing slash) -> "owner/name" */
@@ -161,7 +171,10 @@ export function refreshCi(config, urls) {
         } catch (e) {
           const msg = String(e.message || e).slice(0, 160);
           cache.set(slug, { at: Date.now(), data: { slug, state: 'error' }, error: msg });
-          if (e.status === 401 || e.status === 403) token = null; // force a re-read next sweep
+          if (e.status === 401 || e.status === 403) {
+            token = null;
+            tokenPromise = null; // force a genuine re-read next sweep
+          }
           log(`github: ${slug} failed`, msg);
         }
       }

@@ -9,8 +9,14 @@
 // Response shape matches the original api/prs.js and build_data.py:
 //   { updated, user, prs: [{ repo, num, title, url, updated, sha, head, base,
 //                            checkRuns[], combined, overall, prState, github }] }
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { ghToken, ghApi } from './github.mjs';
 import { log } from './log.mjs';
+
+// The user's own repo, which holds both the monitor page and the shared labels.
+const LBL_OWNER = 'rajdeepraoextras-dev';
+const LBL_REPO = 'pr-pipeline-monitor';
 
 const TTL_MS = 60 * 1000;
 const CONCURRENCY = 8;
@@ -47,8 +53,10 @@ async function mapLimit(items, n, fn) {
 async function collect(tok) {
   if (!cachedLogin) cachedLogin = (await ghApi('/user', tok)).login;
   const login = cachedLogin;
+  let searchFailures = 0;
   const search = (q, extra = '') =>
     ghApi(`/search/issues?q=${encodeURIComponent(q)}${extra}`, tok).catch((e) => {
+      searchFailures += 1;
       log('prs: search failed', String(e).slice(0, 140));
       return { items: [] };
     });
@@ -58,6 +66,12 @@ async function collect(tok) {
     search(`is:pr is:merged author:${login}`, '&sort=updated&order=desc&per_page=20'),
     search(`is:pr is:closed is:unmerged author:${login}`, '&sort=updated&order=desc&per_page=10'),
   ]);
+
+  // GitHub's search API rate-limits aggressively (30/min, plus burst limits).
+  // If every search failed we know nothing, which is NOT the same as "you have
+  // no PRs" -- caching that empty result would blank the board for a minute.
+  // Throw so the caller keeps serving the last good payload instead.
+  if (searchFailures === 3) throw new Error('all PR searches failed (GitHub rate limit?)');
 
   const items = [
     ...(open.items || []).map((i) => [i, 'open']),
@@ -190,13 +204,80 @@ async function refresh(config) {
   return inflight;
 }
 
+// --- the page itself ------------------------------------------------------
+// Served live from pr-pipeline-monitor@main so edits to that repo show up here
+// without re-vendoring or redeploying. The copy in src/web/ is the fallback for
+// when GitHub is unreachable, the token is missing, or the fetch returns
+// something that does not look like the page.
+
+const PAGE_TTL_MS = 10 * 60 * 1000;
+const PAGE_PATH = 'index.html';
+const LOCAL_PAGE = fileURLToPath(new URL('../web/pr-monitor.html', import.meta.url));
+
+let pageCache = { at: 0, html: null, source: null };
+let pageInflight = null;
+
+function looksLikeThePage(html) {
+  return typeof html === 'string' && html.length > 2000 && /PR Pipeline Monitor/i.test(html);
+}
+
+async function fetchRemotePage(config) {
+  const tok = await ghToken(config);
+  if (!tok) throw new Error('no token');
+  const r = await fetch(
+    `https://api.github.com/repos/${LBL_OWNER}/${LBL_REPO}/contents/${PAGE_PATH}?ref=main`,
+    { headers: { authorization: `Bearer ${tok}`, accept: 'application/vnd.github+json', 'user-agent': 'hai-task-bot' } },
+  );
+  if (!r.ok) throw new Error(`GitHub ${r.status}`);
+  const j = await r.json();
+  const html = Buffer.from(j.content || '', 'base64').toString('utf8');
+  if (!looksLikeThePage(html)) throw new Error('fetched content does not look like the monitor page');
+  return html;
+}
+
+async function refreshPage(config) {
+  pageInflight = fetchRemotePage(config)
+    .then((html) => {
+      const changed = pageCache.html && pageCache.html !== html;
+      pageCache = { at: Date.now(), html, source: 'github' };
+      if (changed) log('prs: monitor page updated from pr-pipeline-monitor@main');
+      return html;
+    })
+    .catch(async (e) => {
+      log('prs: could not fetch the monitor page from GitHub, using the bundled copy', String(e?.message || e).slice(0, 140));
+      // Cache the local copy too, so a broken token does not re-hit GitHub every
+      // single request; the TTL still lets it recover on its own later.
+      const html = await readFile(LOCAL_PAGE, 'utf8');
+      pageCache = { at: Date.now(), html, source: 'bundled' };
+      return html;
+    })
+    .finally(() => {
+      pageInflight = null;
+    });
+  return pageInflight;
+}
+
+/** The monitor page. Stale-while-revalidate, never blocks on GitHub twice. */
+export async function getPrPage(config) {
+  if (pageCache.html && Date.now() - pageCache.at < PAGE_TTL_MS) return pageCache.html;
+  if (pageCache.html) {
+    if (!pageInflight) void refreshPage(config);
+    return pageCache.html;
+  }
+  if (pageInflight) return pageInflight;
+  return refreshPage(config);
+}
+
+/** Which copy is currently being served: 'github' or 'bundled'. */
+export function prPageSource() {
+  return pageCache.source;
+}
+
 // --- labels ---------------------------------------------------------------
 // The page keeps per-repo labels ("Fresh task" / "Stale Task") in labels.json
 // on main in the pr-pipeline-monitor repo, so they follow the user across
 // devices. GET reads it; POST commits it (only ever on an explicit save click).
 
-const LBL_OWNER = 'rajdeepraoextras-dev';
-const LBL_REPO = 'pr-pipeline-monitor';
 const LBL_PATH = 'labels.json';
 const COLORS = ['green', 'blue', 'amber', 'purple', 'pink', 'red'];
 
