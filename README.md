@@ -60,6 +60,8 @@ practical. It only re-navigates when the auth check actually fails.
 | `src/lib/dashboard.mjs` | status assembly, token auth, HTTP server |
 | `src/lib/dashboard-page.mjs` | the dashboard HTML/CSS/JS |
 | `src/lib/github.mjs` | task -> GitHub repo -> PR -> check runs, cached |
+| `src/lib/prs.mjs` | backend for the PR Pipeline Monitor: /api/prs and /api/labels |
+| `src/web/pr-monitor.html` | the PR Pipeline Monitor page (vendored from pr-pipeline-monitor) |
 | `src/lib/tunnel.mjs` | Cloudflare quick tunnel supervisor |
 | `src/probe.mjs` | read-only mapper of the tRPC procedure surface |
 | `data/` | state, logs, browser profile, lock. Gitignored, never committed. |
@@ -199,7 +201,32 @@ Served by the bot itself at `http://localhost:7878`.
 - **Config and health** — effective settings; polls, errors, rate limits, restarts in the last hour
 - **Live log** — full tail with text filter, poll-line toggle, pause, severity colouring
 
-Endpoints: `/` (page), `/api/status`, `/api/logs?limit=&polls=&q=`, `/healthz`.
+Endpoints: `/` (page), `/api/status`, `/api/logs?limit=&polls=&q=`, `/healthz`,
+plus the PR Pipeline Monitor below at `/prs`, `/api/prs` and `/api/labels`.
+
+### PR Pipeline Monitor (`/prs`)
+
+A red/green board across **every PR you author**, not just the tasks you
+currently hold: open, recently merged and recently closed, each with its GitHub
+Actions check runs, filters, labels, ETA estimates and flip alerts.
+
+The page comes from the `pr-pipeline-monitor` repo and is served here unmodified.
+It was written to run either on Vercel with a PAT in an env var, or locally off a
+`data.json` snapshot rebuilt by a python loop every 60 seconds. Neither is needed:
+this bot is already running, already authenticated through the `gh` CLI, and
+already reachable over the tunnel, so it serves `/api/prs` and `/api/labels` in
+exactly the shapes the page expects. No second server, no python loop, no PAT in
+the browser.
+
+A cold collect is ~25 seconds (three searches plus two calls per PR), so the
+cache is warmed at startup and served **stale-while-revalidate**: a stale payload
+returns immediately while a refresh runs behind it. Only the very first caller
+ever waits. Warmed responses come back in about 1.5 seconds over the tunnel.
+
+Labels ("Fresh task" / "Stale Task") live in `labels.json` on main in the
+`pr-pipeline-monitor` repo, so they follow you across devices. `GET /api/labels`
+reads it; `POST` commits it, and that is the one and only write this bot ever
+makes to GitHub — it fires solely when you click save in the UI.
 
 ### Access token
 

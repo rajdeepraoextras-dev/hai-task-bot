@@ -6,8 +6,17 @@ import { STATE_PATH, LOG_PATH, DATA_DIR, CONFIG_PATH } from './paths.mjs';
 import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
 import { getCiFor, refreshCi } from './github.mjs';
+import { buildPrs, warmPrs, getLabels, putLabels } from './prs.mjs';
+import { fileURLToPath } from 'node:url';
 
 const LOCK_PATH = path.join(DATA_DIR, 'claim.lock');
+const PR_PAGE_PATH = fileURLToPath(new URL('../web/pr-monitor.html', import.meta.url));
+let prPageCache = null;
+async function prPage() {
+  if (prPageCache) return prPageCache;
+  prPageCache = await readFile(PR_PAGE_PATH, 'utf8');
+  return prPageCache;
+}
 const TASK_URL = (id) => `https://ai.joinhandshake.com/annotations/fellow/task/${id}/continue`;
 
 function localDayKey(ms) {
@@ -432,6 +441,58 @@ export function startDashboard(config) {
         return;
       }
 
+      // --- PR Pipeline Monitor -------------------------------------------
+      // The page is served as-is and gets its data from these two endpoints,
+      // so no separate server, python refresh loop or browser PAT is needed.
+      if (url.pathname === '/prs' || url.pathname === '/prs/') {
+        res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
+        res.end(await prPage());
+        return;
+      }
+
+      if (url.pathname === '/api/prs') {
+        const body = await buildPrs(config);
+        res.writeHead(body?.error && !body.prs ? 503 : 200, {
+          ...headers,
+          'content-type': 'application/json; charset=utf-8',
+        });
+        res.end(JSON.stringify(body));
+        return;
+      }
+
+      if (url.pathname === '/api/labels') {
+        if (req.method === 'GET') {
+          res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(await getLabels(config)));
+          return;
+        }
+        if (req.method === 'POST') {
+          const chunks = [];
+          for await (const c of req) {
+            chunks.push(c);
+            if (Buffer.concat(chunks).length > 256 * 1024) break; // sanity bound
+          }
+          let parsed = {};
+          try {
+            parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {
+            /* treated as empty */
+          }
+          try {
+            const out = await putLabels(config, parsed);
+            res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(out));
+          } catch (e) {
+            res.writeHead(500, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: String(e?.message || e).slice(0, 200) }));
+          }
+          return;
+        }
+        res.writeHead(405, headers);
+        res.end('method not allowed');
+        return;
+      }
+
       if (url.pathname === '/healthz') {
         const s = await buildStatus(config);
         res.writeHead(s.alive ? 200 : 503, { ...headers, 'content-type': 'text/plain' });
@@ -452,6 +513,10 @@ export function startDashboard(config) {
       res.end(String(e).slice(0, 300));
     }
   });
+
+  // A cold PR collect is ~25s, so start one now rather than making the first
+  // visitor wait for it.
+  warmPrs(config);
 
   server.on('error', (e) => log('dashboard failed to start', String(e)));
   server.listen(port, host, () => {

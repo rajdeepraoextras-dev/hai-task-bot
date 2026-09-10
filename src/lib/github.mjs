@@ -25,7 +25,7 @@ let token = null;
 let tokenTried = false;
 
 /** Personal access token: config first, otherwise borrow the gh CLI's. */
-async function getToken(config) {
+export async function ghToken(config) {
   if (config?.githubToken) return config.githubToken;
   if (token || tokenTried) return token;
   tokenTried = true;
@@ -46,7 +46,7 @@ export function repoSlug(url) {
   return m ? `${m[1]}/${m[2]}` : null;
 }
 
-async function api(path, tok) {
+export async function ghApi(path, tok) {
   const r = await fetch(`${API}${path}`, {
     headers: {
       authorization: `Bearer ${tok}`,
@@ -69,12 +69,12 @@ async function api(path, tok) {
  * state), and the check runs on its head commit.
  */
 async function fetchRepo(slug, tok) {
-  const pulls = await api(`/repos/${slug}/pulls?state=all&per_page=20&sort=created&direction=desc`, tok);
+  const pulls = await ghApi(`/repos/${slug}/pulls?state=all&per_page=20&sort=created&direction=desc`, tok);
   if (!Array.isArray(pulls) || pulls.length === 0) {
     return { slug, pr: null, checks: null, state: 'no-pr' };
   }
   const pr = pulls.find((p) => p.state === 'open') || pulls[0];
-  const runs = await api(`/repos/${slug}/commits/${pr.head.sha}/check-runs?per_page=100`, tok);
+  const runs = await ghApi(`/repos/${slug}/commits/${pr.head.sha}/check-runs?per_page=100`, tok);
   const list = Array.isArray(runs?.check_runs) ? runs.check_runs : [];
 
   const counts = { total: list.length, success: 0, failure: 0, running: 0, skipped: 0, other: 0 };
@@ -146,7 +146,7 @@ export function refreshCi(config, urls) {
 
   refreshing = true;
   (async () => {
-    const tok = await getToken(config);
+    const tok = await ghToken(config);
     if (!tok) {
       for (const s of stale) cache.set(s, { at: Date.now(), data: { slug: s, state: 'no-token' }, error: 'no token' });
       return;

@@ -129,6 +129,7 @@ footer{margin-top:20px;font-size:11.5px;color:var(--faint);font-family:var(--mon
   <header>
     <h1>HAI Task Bot</h1>
     <span id="pill" class="pill"><span class="dot"></span><span id="pilltxt">connecting</span></span>
+    <a href="/prs" class="pill" style="color:var(--blue);text-decoration:none">PR pipelines &rarr;</a>
     <span class="spacer"></span>
     <span class="meta" id="clock"></span>
   </header>
