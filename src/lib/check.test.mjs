@@ -337,7 +337,8 @@ test('incident: with every held task in rework, a genuinely new task is claimed 
   });
   const s = await runCheck(page, config(), true);
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
-  assert.deepEqual(targetedClaims, [FRESH[0]], 'claimed a specific new task, not "next"');
+  assert.equal(targetedClaims.length, 1, 'one targeted claim');
+  assert.ok(FRESH.includes(targetedClaims[0]), 'claimed a specific new task, not "next"');
   const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
   assert.equal(persisted.claimLog.length, 1);
 });
@@ -351,7 +352,9 @@ test('incident: a task we already hold is never chosen as the claim target', asy
     targetedClaims,
   });
   await runCheck(page, config(), true);
-  assert.deepEqual(targetedClaims, [FRESH[0]], 'skipped both held ids and took the first fresh one');
+  assert.equal(targetedClaims.length, 1, 'one targeted claim');
+  assert.ok(FRESH.includes(targetedClaims[0]), 'took a fresh task');
+  for (const h of HELD_REWORK) assert.ok(!targetedClaims.includes(h), 'never targets a held task');
 });
 
 test('incident: a needs-fix verdict no longer silences the "tasks available" ping', async () => {
@@ -385,4 +388,75 @@ test('non-uuid claimable keys fall back to claimNextTask rather than claiming ga
   });
   await runCheck(page, config(), true);
   assert.deepEqual(targetedClaims, [], 'task.claimTask never called with a non-id key');
+});
+
+// --- 2026-09-10 evening: losing claim races -------------------------------
+// 50 tasks were listed and the bot got 1 of 5 attempts. Every failure was
+// HTTP 409 "Task X already has an active claim by profile Y" -- another fellow
+// claimed it in the gap between our poll and our claim. The bot gave up for the
+// whole 10s cycle after ONE collision, and always targeted the head of a list
+// that every fellow sees in the same order.
+
+const CONFLICT = (taskId) => ({
+  status: 409, ok: false, targeted: true, serverConfirmed: false,
+  claimedId: null, claimedTaskStatus: null, link: null,
+  error: 'Task ' + taskId + ' already has an active claim by profile other-fellow',
+  raw: '{"error":{"json":{"data":{"code":"CONFLICT","httpStatus":409}}}}',
+});
+
+function racePage({ winOnAttempt = 0, ids = FRESH, held = [] } = {}) {
+  // winOnAttempt 0 => every attempt collides.
+  const targetedClaims = [];
+  let n = 0;
+  const page = fakePage({ claimableIds: ids, heldIdsByProject: { [PID]: held }, targetedClaims });
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    if (fn.toString().includes('task.claimTask')) {
+      n += 1;
+      targetedClaims.push(arg.taskId);
+      if (winOnAttempt && n >= winOnAttempt) {
+        return { status: 200, ok: true, targeted: true, serverConfirmed: true,
+          claimedId: arg.taskId, claimedTaskStatus: null, link: null, error: null, raw: '{}' };
+      }
+      return CONFLICT(arg.taskId);
+    }
+    return inner(fn, arg);
+  };
+  return { page, targetedClaims };
+}
+
+const MANY = Array.from({ length: 12 }, (_, i) => U(100 + i));
+
+test('race: a 409 moves on to the next task instead of wasting the whole cycle', async () => {
+  const { page, targetedClaims } = racePage({ winOnAttempt: 3, ids: MANY });
+  const s = await runCheck(page, config(), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
+  assert.equal(targetedClaims.length, 3, 'tried three different tasks in one cycle');
+  assert.equal(new Set(targetedClaims).size, 3, 'and they were three DIFFERENT tasks');
+});
+
+test('race: losing every attempt reports lost-race, claims nothing, sends no alarm', async () => {
+  const { page, targetedClaims } = racePage({ winOnAttempt: 0, ids: MANY });
+  const s = await runCheck(page, config(), true);
+  const msgs = drainMessages();
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'lost-race');
+  assert.ok(targetedClaims.length > 1 && targetedClaims.length <= 6, 'retries, but bounded');
+  assert.doesNotMatch(msgs, /did not take/i, 'a lost race is not an error worth alerting on');
+  assert.doesNotMatch(msgs, /auto-claimed/i);
+  const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  assert.deepEqual(persisted.claimLog, [], 'nothing counted as claimed');
+});
+
+test('race: candidates are not always taken in list order', async () => {
+  // Every fellow sees the same ordering, so a deterministic pick guarantees
+  // collisions. Over many runs the first target must vary.
+  const first = new Set();
+  for (let i = 0; i < 25; i++) {
+    await rm(path.dirname(STATE_PATH), { recursive: true, force: true });
+    await mkdir(path.dirname(STATE_PATH), { recursive: true });
+    const { page, targetedClaims } = racePage({ winOnAttempt: 1, ids: MANY });
+    await runCheck(page, config(), true);
+    first.add(targetedClaims[0]);
+  }
+  assert.ok(first.size > 1, 'first pick is randomised, got ' + first.size + ' distinct');
 });

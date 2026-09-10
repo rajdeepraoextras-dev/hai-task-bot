@@ -13,6 +13,28 @@ import { log } from './log.mjs';
 
 const BLOCKED_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 
+// How many different tasks to try in a single poll cycle before giving up and
+// waiting for the next one. Each try is one request; the portal allows ~60/min.
+const MAX_CLAIM_ATTEMPTS = 6;
+
+/** Another fellow claimed this task between our poll and our claim. Try the next one. */
+function lostTheRace(res) {
+  return (
+    res.status === 409 ||
+    /already has an active claim|already claimed|CONFLICT/i.test(String(res.error || ''))
+  );
+}
+
+/** Fisher-Yates. Avoids every bot piling onto the same head-of-list task. */
+function shuffled(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
 // When state.json is unreadable we can't persist a per-project cooldown, so the
 // "state unreadable" alert would otherwise fire every poll. Gate it in memory.
 let lastLoadFailedAlertAt = 0;
@@ -205,8 +227,23 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   let res;
+  let tried = 0;
   try {
-    res = targeted ? await claimTask(page, targets[0], claimerId) : await claimNextTask(page, project.id);
+    if (targeted) {
+      // Every fellow polling this queue gets the SAME list in the same order, so
+      // always going for its head means everyone races for one task and most
+      // lose. Shuffle, and when the server says 409 (someone claimed it first)
+      // move straight to the next candidate rather than burning the whole poll
+      // interval on one collision. The API marks these isIgnorable.
+      for (const id of shuffled(targets).slice(0, MAX_CLAIM_ATTEMPTS)) {
+        tried += 1;
+        res = await claimTask(page, id, claimerId);
+        if (!lostTheRace(res)) break;
+      }
+      if (tried > 1) log(`autoclaim: ${tried} attempt(s) on ${project.name} (lost ${tried - 1} race(s) to other fellows)`);
+    } else {
+      res = await claimNextTask(page, project.id);
+    }
   } catch (e) {
     res = {
       status: 0,
@@ -291,6 +328,16 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     log(`autoclaim: UNCERTAIN on ${project.name} (HTTP ${res.status}, reconcile failed)`, res.raw || '');
     return `uncertain:${res.status}`;
   }
+  // Losing every race is normal during a busy surge and is not a fault worth a
+  // Telegram alert every 10 seconds — the availability ping already told the
+  // user tasks are up. Log it and move on.
+  if (lostTheRace(res)) {
+    log(
+      `autoclaim: lost all ${tried} race(s) on ${project.name} — other fellows claimed those tasks first`,
+    );
+    return 'lost-race';
+  }
+
   const detail = res.error ? `, ${escapeHtml(String(res.error).slice(0, 120))}` : '';
   await sendTelegram(
     config,

@@ -15,7 +15,10 @@ import { sendTelegram } from './telegram.mjs';
 import { log } from './log.mjs';
 
 const TUNNEL_PATH = path.join(DATA_DIR, 'tunnel.json');
-const URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+// cloudflared's own startup chatter mentions https://api.trycloudflare.com (the
+// endpoint it registers against). That is NOT the tunnel, so exclude it — a
+// quick tunnel hostname is always several hyphenated words.
+const URL_RE = /https:\/\/(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com/i;
 const RESTART_MS = 10_000;
 
 /**
