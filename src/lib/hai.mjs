@@ -142,6 +142,30 @@ export async function getClaimedCount(page, projectId) {
       if (!Array.isArray(arr)) return fail();
 
       const ids = arr.map((t) => t?.task?.id ?? t?.taskId ?? t?.id).filter(Boolean);
+
+      // Per-task detail for the dashboard. The API does NOT expose when *you*
+      // claimed a task ($related.taskAssignments lists previous attempters, not
+      // you), so the caller times tasks from when it first saw them held.
+      const secs = (s) => {
+        const m = /^\s*(\d+(?:\.\d+)?)\s*(second|minute|hour|day)s?\s*$/i.exec(String(s || ''));
+        if (!m) return null;
+        const n = Number(m[1]);
+        const unit = m[2].toLowerCase();
+        return Math.round(n * (unit === 'second' ? 1 : unit === 'minute' ? 60 : unit === 'hour' ? 3600 : 86400));
+      };
+      const tasks = arr.map((t) => {
+        const stage = t?.history?.[0]?.pipelineStage;
+        return {
+          id: t?.task?.id ?? t?.taskId ?? t?.id ?? null,
+          status: t?.status ?? t?.task?.status ?? null,
+          buildStatus: t?.buildStatus ?? null,
+          buildStatusUpdatedAt: t?.buildStatusUpdatedAt ?? null,
+          updatedAt: t?.updatedAt ?? null,
+          priority: t?.priority ?? null,
+          stageName: stage?.name ?? null,
+          timeLimitSec: secs(stage?.timeLimit),
+        };
+      });
       // Which held tasks are bounced back for rework (task_needs_fixing /
       // task_fix_in_progress). Knowing this from the held list means we never
       // have to fire a claim mutation just to discover it.
@@ -161,6 +185,7 @@ export async function getClaimedCount(page, projectId) {
         activeCount: arr.length,
         activeIds: ids,
         reworkIds,
+        tasks,
         raw: undefined,
       };
     },

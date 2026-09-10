@@ -89,7 +89,17 @@ usefully an `action` (`{type:'continue', link}`) plus `additionalActions`
 mutations are legal for that task. Check there first when hunting for an endpoint.
 
 Task statuses seen in the wild: `task_in_progress`, `task_needs_fixing`,
-`task_fix_in_progress`.
+`task_fix_in_progress`, `task_upgraded_needs_fixing`. A task in `activeTasks[]`
+is by definition **not** submitted by you; submitting moves it out of that list.
+
+`buildStatus` (`passing` / `failing`) is the actionable field: a failing build
+cannot be submitted. `history[0].pipelineStage` carries the stage `name` and its
+`timeLimit` (currently `"10 hours"` on Attempt), which is a real deadline.
+
+**The API never tells you when *you* claimed a task.** `$related.taskAssignments`
+lists *previous* attempters, not the current holder, so the bot records the first
+poll at which it saw a task held and times from there. Anything already held when
+tracking started is estimated from `updatedAt` and shown with a `~` prefix.
 
 ### Mutations
 
@@ -142,7 +152,7 @@ Checks run **in this order**, and all limits are global, not per project:
 Then, and only then:
 
 9. **write-ahead**: persist `lastClaimAttemptAt` *before* the mutation, so a crash over-counts spacing (safe) rather than under-counting (double claim)
-10. pick the first claimable id that is a real uuid and is not already held, and call `task.claimTask`
+10. pick claimable ids that are real uuids and not already held, **shuffle** them, and call `task.claimTask` on each in turn until one sticks (up to 6 per cycle); a 409 means another fellow won that race, so move to the next
 11. **reconcile** against a fresh server-side held count
 
 A claim is only counted when `countRose || responseSaysNew`, where
@@ -162,7 +172,7 @@ Served by the bot itself at `http://localhost:7878`.
 - **Banners** — session expired, rate limiting, rework backlog, slots full
 - **Stat cards** — auto-claim mode, tasks available now, held vs capacity, claims today and all-time, real measured poll cadence
 - **Task availability** — when tasks were last available, current open window, and a history table of past windows with duration, peak task count, and **how many you actually claimed** in each
-- **Tasks you hold** — every held task id, rework-flagged, linking straight to the task
+- **Tasks you hold** — a table of every held task: id (linked), status, build passing/failing, how long you have held it, and time left against the stage deadline
 - **Claims by day** — 30 day bar chart
 - **Config and health** — effective settings; polls, errors, rate limits, restarts in the last hour
 - **Live log** — full tail with text filter, poll-line toggle, pause, severity colouring

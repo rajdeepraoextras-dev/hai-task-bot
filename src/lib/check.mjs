@@ -192,6 +192,23 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
             ids: heldCount.activeIds || [],
             reworkIds: heldCount.reworkIds || [],
             at: nowMs,
+            // The portal never tells us when WE claimed a task, so time it from
+            // the first poll that saw it held. Carried across polls; a task that
+            // predates this tracking falls back to its updatedAt.
+            tasks: (heldCount.tasks || []).map((t) => {
+              const was = (prev.held?.tasks || []).find((x) => x.id === t.id);
+              if (was) return { ...t, firstSeenAt: was.firstSeenAt, seenExact: was.seenExact };
+              // No timing row yet. It is only genuinely "just arrived" if the
+              // previous snapshot existed AND did not already list this id —
+              // otherwise it predates per-task tracking (or the bot restarted)
+              // and updatedAt is the best estimate we have.
+              const watchedItArrive = Boolean(prev.held) && !(prev.held.ids || []).includes(t.id);
+              return {
+                ...t,
+                firstSeenAt: watchedItArrive ? nowMs : Date.parse(t.updatedAt || '') || nowMs,
+                seenExact: watchedItArrive,
+              };
+            }),
           }
         : prev.held || null,
     lastClaimVerdict: claimResult !== undefined ? { verdict: claimResult, at: nowMs } : prev.lastClaimVerdict || null,

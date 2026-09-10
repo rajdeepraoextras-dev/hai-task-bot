@@ -188,12 +188,30 @@ export async function buildStatus(config) {
               count: held.count,
               at: held.at,
               ageSec: held.at ? Math.round((now - held.at) / 1000) : null,
-              tasks: (held.ids || []).map((id) => ({
-                id,
-                short: String(id).slice(0, 8),
-                rework: (held.reworkIds || []).includes(id),
-                url: TASK_URL(id),
-              })),
+              tasks: (held.ids || []).map((id) => {
+                const t = (held.tasks || []).find((x) => x.id === id) || {};
+                const since = t.firstSeenAt || null;
+                const heldMs = since ? now - since : null;
+                const limitMs = t.timeLimitSec ? t.timeLimitSec * 1000 : null;
+                return {
+                  id,
+                  short: String(id).slice(0, 8),
+                  rework: (held.reworkIds || []).includes(id),
+                  url: TASK_URL(id),
+                  status: t.status ?? null,
+                  // Nothing sitting in activeTasks has been submitted by you —
+                  // submitting moves it out of the active list entirely.
+                  submitted: false,
+                  build: t.buildStatus ?? null,
+                  stage: t.stageName ?? null,
+                  priority: t.priority ?? null,
+                  heldSince: since,
+                  heldMs,
+                  heldExact: !!t.seenExact,
+                  timeLimitSec: t.timeLimitSec ?? null,
+                  remainingMs: limitMs != null && heldMs != null ? limitMs - heldMs : null,
+                };
+              }),
               reworkCount: (held.reworkIds || []).length,
               freeSlots: Number.isFinite(out.config.autoClaim?.maxConcurrentClaimed)
                 ? Math.max(0, out.config.autoClaim.maxConcurrentClaimed - held.count)

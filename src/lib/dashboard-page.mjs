@@ -141,26 +141,25 @@ footer{margin-top:20px;font-size:11.5px;color:var(--faint);font-family:var(--mon
     <div id="avail"></div>
   </div>
 
-  <div class="grid two">
-    <div class="card">
-      <h2>Tasks you hold</h2>
-      <div id="held"></div>
-    </div>
-    <div class="card">
-      <h2>Claims by day</h2>
-      <div id="days"></div>
-    </div>
+  <div class="card">
+    <h2>Tasks you hold <span id="heldcount" style="float:right;font-weight:600;color:var(--cyan)"></span></h2>
+    <div id="held"></div>
   </div>
 
   <div class="grid two">
     <div class="card">
+      <h2>Claims by day</h2>
+      <div id="days"></div>
+    </div>
+    <div class="card">
       <h2>Configuration</h2>
       <dl id="cfg"></dl>
     </div>
-    <div class="card">
-      <h2>Health &middot; last hour</h2>
-      <dl id="health"></dl>
-    </div>
+  </div>
+
+  <div class="card">
+    <h2>Health &middot; last hour</h2>
+    <dl id="health"></dl>
   </div>
 
   <div class="card">
@@ -282,12 +281,39 @@ async function tick(){
   $('avail').innerHTML = a;
 
   // held tasks
+  const STATUS_LABEL = {
+    task_in_progress: 'In progress',
+    task_fix_in_progress: 'Fixing',
+    task_needs_fixing: 'Needs fix',
+    task_upgraded_needs_fixing: 'Needs fix',
+  };
+  $('heldcount').textContent = held ? held.count + (ac.maxConcurrentClaimed ? ' / ' + ac.maxConcurrentClaimed : '') : '';
   $('held').innerHTML = held && held.tasks.length
-    ? '<div class="chips">' + held.tasks.map(t =>
-        '<a class="chip' + (t.rework ? ' fix' : '') + '" href="' + t.url + '" target="_blank" rel="noopener">' +
-        '<span class="s"></span>' + esc(t.short) + (t.rework ? ' <span class="tag fix">fix</span>' : '') + '</a>').join('') +
-      '</div><div class="sub" style="margin-top:11px;font-size:11.5px;color:var(--faint)">' +
-      held.count + ' held &middot; ' + held.reworkCount + ' flagged for rework &middot; read ' + agoStr(held.ageSec) + '</div>'
+    ? '<div class="scroll"><table><thead><tr><th>Task</th><th>Status</th><th>Build</th>' +
+      '<th>Held for</th><th>Deadline</th></tr></thead><tbody>' +
+      held.tasks.map(t => {
+        const over = t.remainingMs != null && t.remainingMs <= 0;
+        const soon = t.remainingMs != null && t.remainingMs > 0 && t.remainingMs < 2*3600*1000;
+        return '<tr>' +
+          '<td><a href="' + t.url + '" target="_blank" rel="noopener">' + esc(t.short) + '</a></td>' +
+          '<td><span class="tag ' + (t.rework ? 'fix' : 'on') + '">' +
+            esc(STATUS_LABEL[t.status] || t.status || '?') + '</span></td>' +
+          '<td>' + (t.build === 'passing'
+              ? '<span style="color:var(--green)">passing</span>'
+              : t.build === 'failing' ? '<span style="color:var(--red)">failing</span>'
+              : '<span style="color:var(--faint)">—</span>') + '</td>' +
+          '<td>' + (t.heldMs != null ? (t.heldExact ? '' : '~') + durStr(t.heldMs) : '—') + '</td>' +
+          '<td class="' + (over ? 'err' : '') + '"' + (soon ? ' style="color:var(--amber)"' : '') + '>' +
+            (t.remainingMs == null ? '—' : over ? 'overdue ' + durStr(-t.remainingMs) : durStr(t.remainingMs) + ' left') +
+          '</td></tr>';
+      }).join('') +
+      '</tbody></table></div>' +
+      '<div style="margin-top:11px;font-size:11.5px;color:var(--faint)">' +
+      held.count + ' held &middot; ' + held.reworkCount + ' flagged for rework &middot; ' +
+      (held.freeSlots != null ? held.freeSlots + ' slot' + (held.freeSlots===1?'':'s') + ' free &middot; ' : '') +
+      'none submitted (submitting removes a task from this list) &middot; read ' + agoStr(held.ageSec) +
+      '<br>“~” means the bot inferred the start time because the task was already held when it started watching.' +
+      '</div>'
     : '<div class="empty">' + (held ? 'Holding nothing right now' : 'Held-task list not read yet') + '</div>';
 
   // claims by day

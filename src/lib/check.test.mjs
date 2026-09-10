@@ -460,3 +460,77 @@ test('race: candidates are not always taken in list order', async () => {
   }
   assert.ok(first.size > 1, 'first pick is randomised, got ' + first.size + ' distinct');
 });
+
+// --- held-task timing -----------------------------------------------------
+// The portal never says when YOU claimed a task ($related.taskAssignments lists
+// previous attempters, not you), so the bot times tasks from the first poll
+// that saw them held. A task already held when tracking begins must NOT be
+// reported as "just claimed".
+
+function heldDetailPage(tasks, over = {}) {
+  const page = fakePage({ claimableTaskObjects: [], heldIdsByProject: { [PID]: tasks.map((t) => t.id) }, ...over });
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    if (fn.toString().includes('listClaimedTasksForFellow')) {
+      return { status: 200, activeCount: tasks.length, activeIds: tasks.map((t) => t.id),
+        reworkIds: tasks.filter((t) => /fix|needs/i.test(t.status || '')).map((t) => t.id),
+        tasks, raw: undefined };
+    }
+    return inner(fn, arg);
+  };
+  return page;
+}
+
+const OLD_ISO = new Date(Date.now() - 5 * 3600 * 1000).toISOString();
+
+// With nothing claimable the held list is only re-read every 60s, so push the
+// last-read stamp back to force the next poll to refresh it.
+async function ageHeldRead() {
+  const { writeFile } = await import('node:fs/promises');
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  if (st.projects?.[PID]?.held) st.projects[PID].held.at = 1;
+  await writeFile(STATE_PATH, JSON.stringify(st));
+}
+
+test('held timing: a task already held at startup is dated from updatedAt, not "now"', async () => {
+  const tasks = [{ id: U(1), status: 'task_in_progress', buildStatus: 'passing',
+    updatedAt: OLD_ISO, stageName: 'Attempt', timeLimitSec: 36000 }];
+  const page = heldDetailPage(tasks);
+  await runCheck(page, config(), true);           // first ever snapshot
+  await runCheck(page, config(), true);           // and again
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  const row = st.projects[PID].held.tasks[0];
+  assert.equal(row.seenExact, false, 'must be flagged as an estimate');
+  const heldHours = (Date.now() - row.firstSeenAt) / 3600000;
+  assert.ok(heldHours > 4.5 && heldHours < 5.5, 'dated ~5h ago from updatedAt, got ' + heldHours.toFixed(2) + 'h');
+});
+
+test('held timing: a task that appears while watching is dated exactly and is stable', async () => {
+  const a = { id: U(1), status: 'task_in_progress', buildStatus: 'passing', updatedAt: OLD_ISO, timeLimitSec: 36000 };
+  const b = { id: U(2), status: 'task_in_progress', buildStatus: 'failing', updatedAt: OLD_ISO, timeLimitSec: 36000 };
+  await runCheck(heldDetailPage([a]), config(), true);      // baseline: only a
+  await ageHeldRead();
+  await runCheck(heldDetailPage([a, b]), config(), true);   // b arrives now
+  let st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  const rowB = st.projects[PID].held.tasks.find((t) => t.id === b.id);
+  assert.equal(rowB.seenExact, true, 'we watched it arrive, so the time is exact');
+  assert.ok(Date.now() - rowB.firstSeenAt < 5000, 'dated now');
+  const firstSeen = rowB.firstSeenAt;
+
+  await ageHeldRead();
+  await runCheck(heldDetailPage([a, b]), config(), true);   // later polls must not reset it
+  st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  assert.equal(st.projects[PID].held.tasks.find((t) => t.id === b.id).firstSeenAt, firstSeen, 'timestamp is stable');
+});
+
+test('held timing: per-task status, build and time limit survive into state', async () => {
+  const tasks = [{ id: U(3), status: 'task_fix_in_progress', buildStatus: 'failing',
+    updatedAt: OLD_ISO, stageName: 'Attempt', timeLimitSec: 36000 }];
+  await runCheck(heldDetailPage(tasks), config(), true);
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  const row = st.projects[PID].held.tasks[0];
+  assert.equal(row.status, 'task_fix_in_progress');
+  assert.equal(row.buildStatus, 'failing');
+  assert.equal(row.timeLimitSec, 36000);
+  assert.deepEqual(st.projects[PID].held.reworkIds, [U(3)], 'rework detected from status');
+});
