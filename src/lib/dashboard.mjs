@@ -5,6 +5,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { STATE_PATH, LOG_PATH, DATA_DIR, CONFIG_PATH } from './paths.mjs';
 import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
+import { getCiFor, refreshCi } from './github.mjs';
 
 const LOCK_PATH = path.join(DATA_DIR, 'claim.lock');
 const TASK_URL = (id) => `https://ai.joinhandshake.com/annotations/fellow/task/${id}/continue`;
@@ -139,6 +140,16 @@ export async function buildStatus(config) {
     out.sessionExpiredAlert = (state.lastSessionAlertAt || 0) > 0;
     out.stateLoadFailed = !!state.loadFailed;
 
+    // GitHub CI for the repos behind the held tasks. Cached with a background
+    // refresh, so a dashboard load never waits on the GitHub API.
+    const repoUrls = Object.values(state.projects || {})
+      .flatMap((ps) => (ps.held?.tasks || []).map((t) => t.repoUrl))
+      .filter(Boolean);
+    refreshCi(config, repoUrls);
+    const ci = getCiFor(repoUrls);
+    out.ciKnown = Object.keys(ci).length;
+    out.ciTracked = new Set(repoUrls).size;
+
     out.projects = (out.config.projects || []).map((p) => {
       const ps = (state.projects || {})[p.id] || {};
       const checkedAt = ps.checkedAt ? Date.parse(ps.checkedAt) : 0;
@@ -210,6 +221,9 @@ export async function buildStatus(config) {
                   heldExact: !!t.seenExact,
                   timeLimitSec: t.timeLimitSec ?? null,
                   remainingMs: limitMs != null && heldMs != null ? limitMs - heldMs : null,
+                  repoUrl: t.repoUrl ?? null,
+                  category: t.category ?? null,
+                  ci: t.repoUrl ? ci[t.repoUrl] || null : null,
                 };
               }),
               reworkCount: (held.reworkIds || []).length,

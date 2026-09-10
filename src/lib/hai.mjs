@@ -164,6 +164,11 @@ export async function getClaimedCount(page, projectId) {
           priority: t?.priority ?? null,
           stageName: stage?.name ?? null,
           timeLimitSec: secs(stage?.timeLimit),
+          // data.pr_task_link is the task's GitHub repo (despite the name it is
+          // a repo URL, not a PR URL). This is what links a task to its CI.
+          repoUrl: typeof t?.data?.pr_task_link === 'string' ? t.data.pr_task_link : null,
+          category: t?.data?.['attribute:Category'] ?? null,
+          subCategory: t?.data?.['attribute:Sub-Category'] ?? null,
         };
       });
       // Which held tasks are bounced back for rework (task_needs_fixing /

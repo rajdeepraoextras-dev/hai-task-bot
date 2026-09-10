@@ -206,6 +206,40 @@ const fmtShort = (v) => { const d = new Date(v); return isNaN(d) ? '' : d.toLoca
 const dayLabel = (s) => { const d = new Date(s + 'T12:00:00'); return isNaN(d) ? s :
   d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'}); };
 
+// CI cell helpers -------------------------------------------------------
+function prCell(t){
+  if (!t.repoUrl) return '<span style="color:var(--faint)">—</span>';
+  const c = t.ci;
+  if (!c || !c.pr) {
+    const name = t.repoUrl.split('/').pop().slice(0, 20);
+    return '<a href="' + t.repoUrl + '" target="_blank" rel="noopener" style="color:var(--faint)">' + esc(name) + '</a>';
+  }
+  return '<a href="' + c.pr.url + '" target="_blank" rel="noopener">#' + c.pr.number + '</a>' +
+    (c.openPrCount > 1 ? ' <span style="color:var(--faint)">+' + (c.openPrCount-1) + '</span>' : '');
+}
+function ciCell(t){
+  const c = t.ci;
+  if (!t.repoUrl) return '<span style="color:var(--faint)">—</span>';
+  if (!c) return '<span style="color:var(--faint)">loading…</span>';
+  if (c.error || c.state === 'error') return '<span class="err">error</span>';
+  if (c.state === 'no-token') return '<span style="color:var(--faint)">no gh token</span>';
+  if (c.state === 'no-pr') return '<span style="color:var(--faint)">no PR</span>';
+  if (c.state === 'no-checks') return '<span style="color:var(--faint)">no checks</span>';
+  const k = c.checks || {};
+  const bits = [];
+  if (k.success) bits.push('<span style="color:var(--green)">' + k.success + ' ok</span>');
+  if (k.failure) bits.push('<span style="color:var(--red)">' + k.failure + ' fail</span>');
+  if (k.running) bits.push('<span style="color:var(--amber)">' + k.running + ' running</span>');
+  if (k.skipped) bits.push('<span style="color:var(--faint)">' + k.skipped + ' skip</span>');
+  let out = bits.join(' <span style="color:var(--faint)">·</span> ');
+  if (k.failing && k.failing.length) {
+    out += '<div style="margin-top:3px">' + k.failing.map(f =>
+      '<a href="' + f.url + '" target="_blank" rel="noopener" class="err" style="font-size:10.5px">' +
+      esc(f.name) + '</a>').join('<span style="color:var(--faint)">, </span>') + '</div>';
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- status
 async function tick(){
   let d;
@@ -290,7 +324,7 @@ async function tick(){
   $('heldcount').textContent = held ? held.count + (ac.maxConcurrentClaimed ? ' / ' + ac.maxConcurrentClaimed : '') : '';
   $('held').innerHTML = held && held.tasks.length
     ? '<div class="scroll"><table><thead><tr><th>Task</th><th>Status</th><th>Build</th>' +
-      '<th>Held for</th><th>Deadline</th></tr></thead><tbody>' +
+      '<th>GitHub PR</th><th>Pipeline checks</th><th>Held for</th><th>Deadline</th></tr></thead><tbody>' +
       held.tasks.map(t => {
         const over = t.remainingMs != null && t.remainingMs <= 0;
         const soon = t.remainingMs != null && t.remainingMs > 0 && t.remainingMs < 2*3600*1000;
@@ -302,6 +336,8 @@ async function tick(){
               ? '<span style="color:var(--green)">passing</span>'
               : t.build === 'failing' ? '<span style="color:var(--red)">failing</span>'
               : '<span style="color:var(--faint)">—</span>') + '</td>' +
+          '<td>' + prCell(t) + '</td>' +
+          '<td>' + ciCell(t) + '</td>' +
           '<td>' + (t.heldMs != null ? (t.heldExact ? '' : '~') + durStr(t.heldMs) : '—') + '</td>' +
           '<td class="' + (over ? 'err' : '') + '"' + (soon ? ' style="color:var(--amber)"' : '') + '>' +
             (t.remainingMs == null ? '—' : over ? 'overdue ' + durStr(-t.remainingMs) : durStr(t.remainingMs) + ' left') +

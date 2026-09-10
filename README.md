@@ -59,6 +59,7 @@ practical. It only re-navigates when the auth check actually fails.
 | `src/lib/lock.mjs` | single-claimer lock with a PID + heartbeat |
 | `src/lib/dashboard.mjs` | status assembly, token auth, HTTP server |
 | `src/lib/dashboard-page.mjs` | the dashboard HTML/CSS/JS |
+| `src/lib/github.mjs` | task -> GitHub repo -> PR -> check runs, cached |
 | `src/lib/tunnel.mjs` | Cloudflare quick tunnel supervisor |
 | `src/probe.mjs` | read-only mapper of the tRPC procedure surface |
 | `data/` | state, logs, browser profile, lock. Gitignored, never committed. |
@@ -133,6 +134,27 @@ To learn a mutation's input schema without triggering it, POST
 `{"0":{"json":{}}}` to it. The validator rejects the empty object before the
 procedure body runs and the error lists every required field.
 
+### GitHub pipeline checks
+
+Each task's `data.pr_task_link` is its **repo** URL, despite the name:
+
+```
+https://github.com/handshake-project-dynamo/dynamo-<hash>-<slug>
+```
+
+`src/lib/github.mjs` turns that into `owner/repo`, picks the newest open PR
+(falling back to the newest PR of any state), and reads the check runs on that
+PR's head commit — `validation`, `pass2`, `deep_review`, `ava_review`, `tier1`,
+`qc_exec`, `qc_eval`, `qc_gate`, `gate`, and so on.
+
+Results are cached for 3 minutes (10 after an error) and refreshed in the
+background, so a dashboard load never waits on GitHub and the poll loop is not
+touched. Auth comes from `githubToken` in config, or the `gh` CLI's own token via
+`gh auth token`. Read-only: the bot never writes to GitHub.
+
+Note that the Handshake `buildStatus` field and the GitHub checks disagree
+often — `buildStatus` lags, so trust the checks.
+
 ---
 
 ## Auto-claim and its guardrails
@@ -172,7 +194,7 @@ Served by the bot itself at `http://localhost:7878`.
 - **Banners** — session expired, rate limiting, rework backlog, slots full
 - **Stat cards** — auto-claim mode, tasks available now, held vs capacity, claims today and all-time, real measured poll cadence
 - **Task availability** — when tasks were last available, current open window, and a history table of past windows with duration, peak task count, and **how many you actually claimed** in each
-- **Tasks you hold** — a table of every held task: id (linked), status, build passing/failing, how long you have held it, and time left against the stage deadline
+- **Tasks you hold** — a table of every held task: id (linked), status, build passing/failing, its **GitHub PR**, that PR's **pipeline check results** with the failing check names linked, how long you have held it, and time left against the stage deadline
 - **Claims by day** — 30 day bar chart
 - **Config and health** — effective settings; polls, errors, rate limits, restarts in the last hour
 - **Live log** — full tail with text filter, poll-line toggle, pause, severity colouring
@@ -263,6 +285,7 @@ exit code, which is what makes Task Scheduler's restart-on-failure actually fire
 | `dashboardPort` | 7878 | 0 disables the dashboard |
 | `dashboardHost` | `127.0.0.1` | non-loopback requires a token |
 | `dashboardToken` | `""` | shared secret for dashboard access |
+| `githubToken` | `""` | optional; falls back to `gh auth token` |
 | `tunnel.enabled` | false | run a Cloudflare quick tunnel |
 | `tunnel.cloudflaredPath` | `""` | override if not on `PATH` |
 | `projects[]` | — | `{id, name}` to watch |
