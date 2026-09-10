@@ -1,0 +1,29 @@
+{
+  "telegramBotToken": "PASTE_FROM_BOTFATHER",
+  "telegramChatId": "PASTE_YOUR_CHAT_ID",
+  "pollIntervalSeconds": 90,
+  "headless": true,
+  "browserChannel": "",
+  "notifyOnStart": true,
+  "heartbeatHours": 12,
+  "dashboardPort": 7878,
+  "dashboardHost": "127.0.0.1",
+  "dashboardToken": "GENERATE_A_LONG_RANDOM_STRING",
+  "projects": [
+    {
+      "id": "a1d39753-ae51-41df-8c86-2b7e73c6bd6b",
+      "name": "Project Dynamo"
+    }
+  ],
+  "autoClaim": {
+    "enabled": false,
+    "dryRun": true,
+    "projects": [
+      "a1d39753-ae51-41df-8c86-2b7e73c6bd6b"
+    ],
+    "maxClaimsPerDay": 10,
+    "maxConcurrentClaimed": 10,
+    "minSecondsBetweenClaims": 10,
+    "activeHours": null
+  }
+}

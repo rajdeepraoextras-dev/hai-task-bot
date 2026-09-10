@@ -1,0 +1,301 @@
+import { saveState } from './state.mjs';
+import {
+  getClaimedCount,
+  claimNextTask,
+  claimTask,
+  getSelfProfileId,
+  isTaskId,
+  claimedTaskUrl,
+  tasksPageUrl,
+} from './hai.mjs';
+import { sendTelegram, escapeHtml } from './telegram.mjs';
+import { log } from './log.mjs';
+
+const BLOCKED_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
+
+// When state.json is unreadable we can't persist a per-project cooldown, so the
+// "state unreadable" alert would otherwise fire every poll. Gate it in memory.
+let lastLoadFailedAlertAt = 0;
+
+function toMinutes(hhmm) {
+  const [h, m] = String(hhmm).split(':').map(Number);
+  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
+
+function withinActiveHours(ac, now) {
+  if (!ac.activeHours) return true;
+  const start = toMinutes(ac.activeHours.start ?? '00:00');
+  const end = toMinutes(ac.activeHours.end ?? '23:59');
+  const cur = now.getHours() * 60 + now.getMinutes();
+  return start <= end ? cur >= start && cur <= end : cur >= start || cur <= end;
+}
+
+function dateKey(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function claimsToday(claimLog, now) {
+  const key = dateKey(now);
+  return (claimLog || []).filter((ts) => {
+    const d = new Date(ts);
+    return !Number.isNaN(d.getTime()) && dateKey(d) === key;
+  }).length;
+}
+
+function notifyBlocked(config, rec, project, now, reason) {
+  if (now.getTime() - (rec.lastBlockedNotifyAt || 0) > BLOCKED_NOTIFY_COOLDOWN_MS) {
+    rec.lastBlockedNotifyAt = now.getTime();
+    sendTelegram(
+      config,
+      `🔔 <b>${escapeHtml(project.name)}</b>: a task is available, but auto-claim is holding off (${escapeHtml(reason)}).\nClaim it yourself if you want it: ${tasksPageUrl(project.id)}`,
+    ).catch((e) => log('blocked-notify send failed', String(e)));
+  }
+  return `blocked: ${reason}`;
+}
+
+/**
+ * Sum the fellow's held tasks across every known project (the count endpoint is
+ * per-project). Returns { held, ok, perProject } where ok is false if ANY
+ * project's count could not be read — in which case the caller must not claim.
+ */
+async function sumHeld(page, projectIds, preHeld) {
+  const perProject = {};
+  let ok = true;
+  let held = 0;
+  for (const id of projectIds) {
+    let c = preHeld && preHeld[id] && preHeld[id].activeCount != null ? preHeld[id] : null;
+    if (!c) {
+      try {
+        c = await getClaimedCount(page, id);
+      } catch (e) {
+        c = { status: 0, activeCount: null, raw: String(e).slice(0, 150) };
+      }
+    }
+    perProject[id] = c;
+    if (c.activeCount == null) ok = false;
+    else held += c.activeCount;
+  }
+  return { held: ok ? held : null, ok, perProject };
+}
+
+/**
+ * Runs only when a poll saw availability on `project`. Every limit is checked
+ * here BEFORE the mutation; state is persisted at each step so a crash cannot
+ * lose a claim or reopen a limit.
+ *
+ * @param {object}   a
+ * @param {import('playwright').Page} a.page
+ * @param {object}   a.config          full config (a.config.autoClaim drives this)
+ * @param {object}   a.project         { id, name } that showed availability
+ * @param {object}   a.state           mutated + persisted in place
+ * @param {string[]} a.allProjectIds   every project id, for the fellow-wide held count
+ * @param {boolean}  a.locked          this process holds the claim lock
+ * @param {string[]} [a.claimableTaskIds] ids from the claimable-tasks listing,
+ *   when the portal provided one — lets us tell "a task you don't have yet"
+ *   from "one of your own tasks bounced back into the queue" (e.g. needs a
+ *   fix) before ever calling the claim mutation.
+ * @returns {Promise<string>} short status for the poll summary
+ */
+export async function maybeAutoClaim({ page, config, project, state, allProjectIds, locked, claimableTaskIds, preHeld }) {
+  const ac = config.autoClaim;
+  if (!ac || !ac.enabled) return 'disabled';
+  if (!ac.projects.includes(project.id)) return 'not-configured';
+
+  const now = new Date();
+  state.claims[project.id] ||= { lastBlockedNotifyAt: 0 };
+  const rec = state.claims[project.id];
+
+  if (state.loadFailed) {
+    if (now.getTime() - lastLoadFailedAlertAt > BLOCKED_NOTIFY_COOLDOWN_MS) {
+      lastLoadFailedAlertAt = now.getTime();
+      sendTelegram(
+        config,
+        `⚠️ <b>${escapeHtml(project.name)}</b>: local state file is unreadable — auto-claim is paused until it recovers. Delete <code>data/state.json*</code> if this persists.`,
+      ).catch((e) => log('loadFailed alert send failed', String(e)));
+    }
+    log(`autoclaim: state unreadable, not claiming on ${project.name}`);
+    return 'blocked: local state unreadable';
+  }
+  if (!locked) {
+    return notifyBlocked(config, rec, project, now, 'another bot instance is the active claimer');
+  }
+  if (!withinActiveHours(ac, now)) {
+    return notifyBlocked(config, rec, project, now, `outside active hours ${ac.activeHours.start}-${ac.activeHours.end}`);
+  }
+
+  // Spacing — GLOBAL last attempt (any project, incl. failed / dry-run).
+  const sinceSec = (now.getTime() - (state.lastClaimAttemptAt || 0)) / 1000;
+  if (sinceSec < ac.minSecondsBetweenClaims) {
+    return `spacing ${Math.round(sinceSec)}s/${ac.minSecondsBetweenClaims}s`;
+  }
+
+  // Per-day cap — GLOBAL claim log.
+  const today = claimsToday(state.claimLog, now);
+  if (today >= ac.maxClaimsPerDay) {
+    return notifyBlocked(config, rec, project, now, `daily cap ${today}/${ac.maxClaimsPerDay}`);
+  }
+
+  // Concurrent cap — server-authoritative, summed across all projects.
+  // preHeld (the count checkProject just fetched for this project) is reused to
+  // avoid a duplicate request; other projects are still read fresh.
+  const before = await sumHeld(page, allProjectIds, preHeld);
+  if (!before.ok) {
+    log('autoclaim: a claimed-count read failed, not claiming', Object.values(before.perProject).map((c) => c.status));
+    return 'claimed-count-unavailable';
+  }
+  if (before.held >= ac.maxConcurrentClaimed) {
+    return notifyBlocked(config, rec, project, now, `holding ${before.held}/${ac.maxConcurrentClaimed}`);
+  }
+  const beforeThis = before.perProject[project.id]?.activeCount ?? null;
+  const beforeIds = new Set(before.perProject[project.id]?.activeIds || []);
+
+  // If we know exactly which tasks are "claimable" and every one of them is
+  // already something you hold, there is nothing new to claim — it's just an
+  // existing task bounced back into the queue (e.g. needs a fix). Don't call
+  // the claim mutation at all; nothing to confirm, nothing ambiguous.
+  if (Array.isArray(claimableTaskIds) && claimableTaskIds.length > 0 && claimableTaskIds.every((id) => beforeIds.has(id))) {
+    const rework = new Set(before.perProject[project.id]?.reworkIds || []);
+    const needsFix = claimableTaskIds.some((id) => rework.has(id));
+    log(
+      `autoclaim: skip on ${project.name} — claimable task(s) [${claimableTaskIds.join(',')}] ` +
+        `already held${needsFix ? ' and flagged for rework' : ''}, not a new claim`,
+    );
+    return needsFix ? 'needs-fix' : 'already-held';
+  }
+
+  if (ac.dryRun) {
+    state.lastClaimAttemptAt = now.getTime();
+    await saveState(state);
+    await sendTelegram(
+      config,
+      `🔸 <b>${escapeHtml(project.name)}</b> DRY RUN: task available, all limits OK, would auto-claim now (holding ${before.held}/${ac.maxConcurrentClaimed}, ${today}/${ac.maxClaimsPerDay} today).\n${tasksPageUrl(project.id)}`,
+    ).catch((e) => log('dryrun notify failed', String(e)));
+    log(`autoclaim DRY RUN on ${project.name}`);
+    return 'dry-run';
+  }
+
+  // WRITE-AHEAD: record + persist the attempt BEFORE the mutation. If the
+  // claim call then crashes or its response is lost, the worst case is that
+  // spacing is over-counted (safe), never under-counted.
+  state.lastClaimAttemptAt = now.getTime();
+  await saveState(state);
+
+  // Pick a SPECIFIC task: one the portal listed as claimable that we do not
+  // already hold. claimNextTask cannot be steered, and once any of your tasks is
+  // flagged for rework it answers every call with that task instead of reaching
+  // the open queue — which is how 50 available tasks produced 310 "re-affirmed
+  // existing task" responses and zero claims.
+  const targets = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
+    (id) => isTaskId(id) && !beforeIds.has(id),
+  );
+  let claimerId = null;
+  if (targets.length) {
+    try {
+      claimerId = await getSelfProfileId(page);
+    } catch {
+      claimerId = null;
+    }
+  }
+  const targeted = targets.length > 0 && Boolean(claimerId);
+  if (!targeted && (claimableTaskIds || []).length > 0) {
+    log(
+      `autoclaim: no targetable id on ${project.name} ` +
+        `(${targets.length} candidate(s), claimerId=${claimerId ? 'ok' : 'unavailable'}) — falling back`,
+    );
+  }
+
+  let res;
+  try {
+    res = targeted ? await claimTask(page, targets[0], claimerId) : await claimNextTask(page, project.id);
+  } catch (e) {
+    res = {
+      status: 0,
+      ok: false,
+      serverConfirmed: false,
+      claimedId: null,
+      claimedTaskStatus: null,
+      link: null,
+      error: String(e).slice(0, 200),
+      raw: '',
+    };
+  }
+
+  // RECONCILE against server truth: did THIS project's held count actually rise?
+  let afterThis = null;
+  try {
+    const c = await getClaimedCount(page, project.id);
+    afterThis = c.activeCount;
+  } catch {
+    afterThis = null;
+  }
+
+  const confirmable = afterThis != null && beforeThis != null;
+  const countRose = confirmable && afterThis > beforeThis;
+
+  // task.claimNextTask returns status:"claimed" even when it is just
+  // re-affirming a task you already hold (one bounced back for a fix). So the
+  // response confirms a NEW claim only when the id is one you did NOT already
+  // hold AND the task isn't in a rework state.
+  const reworkStatus =
+    typeof res.claimedTaskStatus === 'string' &&
+    /fix|revis|rework|redo|needs|reopen/i.test(res.claimedTaskStatus);
+  const idIsNew = res.claimedId && !beforeIds.has(res.claimedId);
+  const responseSaysNew = res.serverConfirmed && idIsNew && !reworkStatus;
+
+  // A real new claim raises the fellow-wide count; take the response's word for
+  // it only when it names a genuinely-new id.
+  const claimed = countRose || responseSaysNew;
+
+  // Re-affirmation: server confirmed, count flat, and it's a task you already
+  // hold (by id, or the status says rework).
+  const reaffirmed =
+    !claimed && res.serverConfirmed && res.claimedId && (beforeIds.has(res.claimedId) || reworkStatus);
+
+  if (reaffirmed) {
+    await saveState(state);
+    log(
+      `autoclaim: re-affirmed existing task ${res.claimedId} on ${project.name} ` +
+        `(status ${res.claimedTaskStatus || '?'}, held-before=${beforeIds.has(res.claimedId)}) — not a new claim`,
+    );
+    // 'needs-fix' means a task of yours is genuinely flagged for rework (worth a
+    // rare reminder); plain 'already-held' is just the server re-handing you a
+    // task you already have (silent).
+    return reworkStatus ? 'needs-fix' : 'already-held';
+  }
+
+  if (claimed) {
+    state.claimLog = [...(state.claimLog || []), now.toISOString()].slice(-300);
+    await saveState(state);
+    const link = res.claimedId ? claimedTaskUrl(res.claimedId) : tasksPageUrl(project.id);
+    const holding = countRose ? before.held + (afterThis - beforeThis) : before.held + 1;
+    await sendTelegram(
+      config,
+      `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed a task.\nToday ${today + 1}/${ac.maxClaimsPerDay} · holding ${holding}/${ac.maxConcurrentClaimed}\n${link}`,
+    ).catch((e) => log('claim-ok notify failed', String(e)));
+    log(
+      `autoclaim: claimed ${res.claimedId || '?'} on ${project.name} ` +
+        `via ${targeted ? 'claimTask (targeted)' : 'claimNextTask'} ` +
+        `(this project ${beforeThis} -> ${afterThis}, serverConfirmed=${res.serverConfirmed})`,
+    );
+    return 'claimed';
+  }
+
+  await saveState(state); // lastClaimAttemptAt already advanced; nothing else changed
+  if (!confirmable) {
+    // The claim call errored or its response was lost AND we could not re-read
+    // the server count. It may or may not have gone through.
+    await sendTelegram(
+      config,
+      `⚠️ <b>${escapeHtml(project.name)}</b>: auto-claim outcome is uncertain (couldn't confirm with the server). Check the portal to see if a task was claimed.\n${tasksPageUrl(project.id)}`,
+    ).catch((e) => log('claim-uncertain notify failed', String(e)));
+    log(`autoclaim: UNCERTAIN on ${project.name} (HTTP ${res.status}, reconcile failed)`, res.raw || '');
+    return `uncertain:${res.status}`;
+  }
+  const detail = res.error ? `, ${escapeHtml(String(res.error).slice(0, 120))}` : '';
+  await sendTelegram(
+    config,
+    `⚠️ <b>${escapeHtml(project.name)}</b>: auto-claim did not take (HTTP ${res.status}${detail}) — server didn't confirm a claim and the task count is unchanged. Nothing claimed.\n${tasksPageUrl(project.id)}`,
+  ).catch((e) => log('claim-fail notify failed', String(e)));
+  log(`autoclaim: no claim on ${project.name} (HTTP ${res.status}, this project ${beforeThis} -> ${afterThis})`, res.raw || '');
+  return `no-claim:${res.status}`;
+}

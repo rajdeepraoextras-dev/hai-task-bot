@@ -1,0 +1,324 @@
+// All calls run *inside the page* via page.evaluate so they inherit the
+// logged-in session cookies for ai.joinhandshake.com (same-origin fetch).
+
+const PROJECTS_URL = 'https://ai.joinhandshake.com/fellow/projects';
+const TRPC = 'https://ai.joinhandshake.com/api/trpc';
+
+export function tasksPageUrl(projectId) {
+  return `https://ai.joinhandshake.com/fellow/${projectId}/tasks`;
+}
+
+export function claimedTaskUrl(taskId) {
+  return `https://ai.joinhandshake.com/annotations/fellow/task/${taskId}/continue`;
+}
+
+/** Navigate to a known authenticated page. Returns the final URL. */
+export async function openPortal(page) {
+  await page.goto(PROJECTS_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+  // Let any auth redirect (server 302 or client bounce) settle.
+  await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+  return page.url();
+}
+
+/**
+ * Session health as seen from the page:
+ *   'ok'      - signed in, API works
+ *   'expired' - clearly signed out (login redirect or 401/403)
+ *   'unknown' - could not tell (network error, Cloudflare, 5xx)
+ */
+export async function checkAuth(page) {
+  let url;
+  try {
+    url = new URL(page.url());
+  } catch {
+    return 'unknown';
+  }
+  // Signed-out users get bounced to the Handshake access/login gateway
+  // (app.joinhandshake.com/access or ai.joinhandshake.com/auth) or to Google.
+  if (url.hostname !== 'ai.joinhandshake.com') return 'expired';
+  if (/^\/(auth|access|login|sign[_-]?in)/i.test(url.pathname)) return 'expired';
+
+  return page.evaluate(async (base) => {
+    try {
+      const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
+      const r = await fetch(`${base}/profile.getSelf?batch=1&input=${input}`, { credentials: 'include' });
+      const text = await r.text();
+      if (r.ok && /"result"/.test(text)) return 'ok';
+      if (r.status === 401 || r.status === 403 || /UNAUTHORIZED/.test(text)) return 'expired';
+      return 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }, TRPC);
+}
+
+/** Convenience boolean used by the login script. */
+export async function isAuthenticated(page) {
+  return (await checkAuth(page)) === 'ok';
+}
+
+/**
+ * Ask the portal for claimable tasks on one project — ONE API call (the
+ * authoritative task list; hasClaimable is derived from it). Keeping this to a
+ * single request matters: the portal rate-limits at ~60 req/min and a tight
+ * poll makes several calls per cycle.
+ * Returns { status, hasClaimable, tasks, retryAfterSeconds, raw }.
+ */
+export async function getClaimableTasks(page, projectId) {
+  return page.evaluate(
+    async ({ base, projectId }) => {
+      const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
+      let r;
+      let text;
+      try {
+        r = await fetch(`${base}/task.getAllClaimableTasksForFellow?batch=1&input=${input}`, {
+          credentials: 'include',
+          headers: { 'x-trpc-source': 'hai-task-bot' },
+        });
+        text = await r.text();
+      } catch (e) {
+        return { status: 0, hasClaimable: false, tasks: [], retryAfterSeconds: 0, raw: String(e).slice(0, 200) };
+      }
+
+      let value;
+      let retryAfterSeconds = 0;
+      try {
+        const j = JSON.parse(text)?.[0];
+        value = j?.result?.data?.json;
+        retryAfterSeconds = Number(j?.error?.json?.data?.retryAfterSeconds) || 0;
+      } catch {
+        /* leave value undefined */
+      }
+      const tasks = Array.isArray(value?.tasks) ? value.tasks : [];
+      return {
+        status: r.status,
+        hasClaimable: tasks.length > 0,
+        tasks,
+        retryAfterSeconds,
+        raw: r.status === 200 ? undefined : `${r.status} ${text}`.slice(0, 400),
+      };
+    },
+    { base: TRPC, projectId },
+  );
+}
+
+/**
+ * How many tasks the fellow currently holds on ONE project (the endpoint
+ * filters by annotationProjectId, so a fellow-wide total means summing this
+ * across every project).
+ *
+ * Returns { status, activeCount, activeIds, raw }. activeCount is a number ONLY
+ * when a well-formed success body was parsed; it is null on any transport error,
+ * non-JSON body (Cloudflare / re-auth page), tRPC error envelope, or unexpected
+ * shape. Callers MUST treat activeCount == null as "unknown -> do not claim".
+ */
+export async function getClaimedCount(page, projectId) {
+  return page.evaluate(
+    async ({ base, projectId }) => {
+      const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
+      let r;
+      let text;
+      try {
+        r = await fetch(`${base}/task.listClaimedTasksForFellow?batch=1&input=${input}`, {
+          credentials: 'include',
+          headers: { 'x-trpc-source': 'hai-task-bot' },
+        });
+        text = await r.text();
+      } catch (e) {
+        return { status: 0, activeCount: null, activeIds: [], raw: String(e).slice(0, 200) };
+      }
+
+      const fail = () => ({ status: r.status, activeCount: null, activeIds: [], raw: text.slice(0, 300) });
+
+      let box;
+      try {
+        box = JSON.parse(text)?.[0];
+      } catch {
+        return fail();
+      }
+      if (!box || box.error || !box.result) return fail();
+
+      const arr = box.result?.data?.json?.activeTasks;
+      if (!Array.isArray(arr)) return fail();
+
+      const ids = arr.map((t) => t?.task?.id ?? t?.taskId ?? t?.id).filter(Boolean);
+      // Which held tasks are bounced back for rework (task_needs_fixing /
+      // task_fix_in_progress). Knowing this from the held list means we never
+      // have to fire a claim mutation just to discover it.
+      const reworkIds = arr
+        .filter((t) => /fix|revis|rework|redo|needs|reopen/i.test(String(t?.status ?? t?.task?.status ?? '')))
+        .map((t) => t?.task?.id ?? t?.taskId ?? t?.id)
+        .filter(Boolean);
+      // If we counted N held tasks but couldn't pull N ids, the shape drifted —
+      // fail closed for the id-matching guards rather than reporting a
+      // silently-incomplete held-id set.
+      if (ids.length !== arr.length) {
+        return { status: r.status, activeCount: null, activeIds: [], raw: `id/count mismatch: ${ids.length}/${arr.length}` };
+      }
+
+      return {
+        status: r.status,
+        activeCount: arr.length,
+        activeIds: ids,
+        reworkIds,
+        raw: undefined,
+      };
+    },
+    { base: TRPC, projectId },
+  );
+}
+
+/**
+ * The fellow's own profile id, which task.claimTask wants as `claimerId`.
+ * Memoised for the life of the process — it never changes for a given login.
+ * Returns null if it could not be read (callers fall back to claimNextTask).
+ */
+let cachedProfileId = null;
+export async function getSelfProfileId(page) {
+  if (cachedProfileId) return cachedProfileId;
+  const id = await page.evaluate(async (base) => {
+    try {
+      const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
+      const r = await fetch(`${base}/profile.getSelf?batch=1&input=${input}`, {
+        credentials: 'include',
+        headers: { 'x-trpc-source': 'hai-task-bot' },
+      });
+      const j = JSON.parse(await r.text())?.[0]?.result?.data?.json;
+      return j?.profile?.id ?? null;
+    } catch {
+      return null;
+    }
+  }, TRPC);
+  if (id) cachedProfileId = id;
+  return id;
+}
+
+/**
+ * Claim ONE SPECIFIC task (POST mutation — has real effect).
+ *
+ * This is the endpoint that actually works when the fellow has tasks sitting in
+ * a rework state. task.claimNextTask means "give me my next task", and while any
+ * of your tasks are flagged task_needs_fixing / task_fix_in_progress the server
+ * answers that with one of THOSE, forever — it never reaches the open queue.
+ * Naming the task id sidesteps that entirely.
+ *
+ * Returns the same shape as claimNextTask so callers can treat them alike.
+ */
+export async function claimTask(page, taskId, claimerId) {
+  return page.evaluate(
+    async ({ base, taskId, claimerId }) => {
+      let r;
+      let text;
+      try {
+        r = await fetch(`${base}/task.claimTask?batch=1`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json', 'x-trpc-source': 'hai-task-bot' },
+          body: JSON.stringify({ '0': { json: { taskId, claimerId } } }),
+        });
+        text = await r.text();
+      } catch (e) {
+        return {
+          status: 0, ok: false, targeted: true, serverConfirmed: false,
+          claimedId: null, claimedTaskStatus: null, link: null,
+          error: String(e).slice(0, 200), raw: '',
+        };
+      }
+      let value;
+      let error;
+      try {
+        const j = JSON.parse(text);
+        value = j?.[0]?.result?.data?.json;
+        error = j?.[0]?.error?.json?.message ?? j?.[0]?.error?.message;
+      } catch {
+        error = 'unparseable response';
+      }
+      return {
+        status: r.status,
+        ok: r.status === 200 && !error,
+        targeted: true,
+        // We asked for one named task, so a clean 200 means that task is ours.
+        // The caller still reconciles against the held count before counting it.
+        serverConfirmed: r.status === 200 && !error,
+        claimedId: value?.task?.id ?? value?.taskId ?? value?.id ?? taskId,
+        claimedTaskStatus: value?.task?.status ?? value?.status ?? null,
+        link: value?.route ?? value?.link ?? value?.redirectTo ?? null,
+        error: error ?? null,
+        raw: text.slice(0, 600),
+      };
+    },
+    { base: TRPC, taskId, claimerId },
+  );
+}
+
+/**
+ * Claim the next available task on a project (POST mutation — has real effect).
+ * Returns { status, ok, claimedId, link, error, raw }.
+ * Caller is responsible for every guardrail check BEFORE calling this.
+ *
+ * FALLBACK ONLY — prefer claimTask() when a specific task id is known. See the
+ * note on claimTask for why "next" is a trap once you have rework outstanding.
+ */
+export async function claimNextTask(page, projectId) {
+  return page.evaluate(
+    async ({ base, projectId }) => {
+      const r = await fetch(`${base}/task.claimNextTask?batch=1`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json', 'x-trpc-source': 'hai-task-bot' },
+        body: JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }),
+      });
+      const text = await r.text();
+      let value;
+      let error;
+      try {
+        const j = JSON.parse(text);
+        value = j?.[0]?.result?.data?.json;
+        error = j?.[0]?.error?.json?.message ?? j?.[0]?.error?.message;
+      } catch {
+        error = 'unparseable response';
+      }
+      const claimedId =
+        value?.task?.id ?? value?.taskId ?? value?.id ?? value?.claimedTask?.id ?? null;
+      const claimedTaskStatus = value?.task?.status ?? value?.claimedTask?.status ?? null;
+      const link = value?.route ?? value?.link ?? value?.redirectTo ?? null;
+      return {
+        status: r.status,
+        ok: r.status === 200 && !error,
+        // The response's own verdict. NOT sufficient on its own to count a
+        // claim — task.claimNextTask returns status:"claimed" even when it is
+        // just re-affirming a task you already hold. The caller decides using
+        // this together with the held-count delta and claimedTaskStatus.
+        serverConfirmed: value?.status === 'claimed' && Boolean(claimedId),
+        claimedId,
+        claimedTaskStatus,
+        link,
+        error: error ?? null,
+        raw: text.slice(0, 600),
+      };
+    },
+    { base: TRPC, projectId },
+  );
+}
+
+/** Stable identifier for a task object across polls. */
+export function taskKey(task) {
+  return String(task?.id ?? task?.taskId ?? task?.annotationTaskId ?? task?.uuid ?? JSON.stringify(task));
+}
+
+/** True if `k` is a real task uuid we can hand to task.claimTask. */
+export function isTaskId(k) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(k));
+}
+
+/** Human label for a task object (fields vary; be defensive). */
+export function taskLabel(task) {
+  return (
+    task?.title ??
+    task?.name ??
+    task?.taskName ??
+    task?.displayName ??
+    task?.summary ??
+    taskKey(task)
+  );
+}

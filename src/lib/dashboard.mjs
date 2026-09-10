@@ -1,0 +1,430 @@
+import http from 'node:http';
+import { readFile, stat, open } from 'node:fs/promises';
+import path from 'node:path';
+import { timingSafeEqual } from 'node:crypto';
+import { STATE_PATH, LOG_PATH, DATA_DIR, CONFIG_PATH } from './paths.mjs';
+import { log } from './log.mjs';
+import { PAGE } from './dashboard-page.mjs';
+
+const LOCK_PATH = path.join(DATA_DIR, 'claim.lock');
+const TASK_URL = (id) => `https://ai.joinhandshake.com/annotations/fellow/task/${id}/continue`;
+
+function localDayKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function tailLines(file, maxBytes = 256 * 1024, maxLines = 1500) {
+  let fh;
+  try {
+    fh = await open(file, 'r');
+    const { size } = await fh.stat();
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    await fh.read(buf, 0, buf.length, start);
+    const lines = buf.toString('utf8').split('\n').filter(Boolean);
+    // A partial first line is likely sliced mid-record; drop it.
+    if (start > 0) lines.shift();
+    return lines.slice(-maxLines);
+  } catch {
+    return [];
+  } finally {
+    await fh?.close();
+  }
+}
+
+const LINE_RE = /^\[([^\]]+)\]\s+([\s\S]*)$/;
+
+/** Classify a log line so the UI can colour it. */
+export function classify(rest) {
+  if (/^poll \{/.test(rest)) return 'poll';
+  if (/rate limited|429/i.test(rest)) return 'ratelimit';
+  if (/error|failed|crash|could not|unreadable|stuck|EPERM/i.test(rest)) return 'error';
+  if (/^autoclaim: claimed|auto-claimed/i.test(rest)) return 'claim';
+  if (/already-held|re-affirmed|needs attention|flagged for rework/i.test(rest)) return 'held';
+  if (/watch started|shutting down|replacement page|recovered|dashboard:/i.test(rest)) return 'lifecycle';
+  if (/blocked:|DRY RUN|uncertain|no claim|falling back|no targetable/i.test(rest)) return 'blocked';
+  if (/^notified:/i.test(rest)) return 'notify';
+  return 'info';
+}
+
+function parseEvents(lines, { includePolls = false } = {}) {
+  const events = [];
+  for (const line of lines) {
+    const m = LINE_RE.exec(line);
+    if (!m) continue;
+    const [, ts, rest] = m;
+    const kind = classify(rest);
+    if (kind === 'poll' && !includePolls) continue;
+    events.push({ ts, kind, text: rest.length > 600 ? rest.slice(0, 600) + '…' : rest });
+  }
+  return events.reverse();
+}
+
+function safeJson(s) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+const hrsAgo = (now, ms, h) => ms && now - ms < h * 3600 * 1000;
+
+/** Read every source and assemble the status object. */
+export async function buildStatus(config) {
+  const now = Date.now();
+  const out = { now, ok: true };
+
+  // --- config summary (NEVER expose the telegram token or the dash token) ---
+  out.config = {
+    pollIntervalSeconds: config?.pollIntervalSeconds ?? null,
+    projects: (config?.projects ?? []).map((p) => ({ id: p.id, name: p.name })),
+    autoClaim: config?.autoClaim
+      ? {
+          enabled: config.autoClaim.enabled,
+          dryRun: config.autoClaim.dryRun,
+          maxClaimsPerDay: config.autoClaim.maxClaimsPerDay,
+          maxConcurrentClaimed: config.autoClaim.maxConcurrentClaimed,
+          minSecondsBetweenClaims: config.autoClaim.minSecondsBetweenClaims,
+          activeHours: config.autoClaim.activeHours,
+          projects: config.autoClaim.projects,
+        }
+      : null,
+  };
+  if (!config) {
+    try {
+      const raw = JSON.parse(await readFile(CONFIG_PATH, 'utf8'));
+      out.config.pollIntervalSeconds ??= raw.pollIntervalSeconds ?? null;
+      out.config.autoClaim ??= raw.autoClaim ?? null;
+      out.config.projects = out.config.projects.length ? out.config.projects : raw.projects || [];
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // --- state.json ---
+  let state = null;
+  try {
+    state = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  } catch (e) {
+    out.state = { error: String(e).slice(0, 200) };
+  }
+
+  if (state) {
+    const claimLog = Array.isArray(state.claimLog) ? state.claimLog : [];
+    const today = localDayKey(now);
+    const byDay = {};
+    for (const iso of claimLog) {
+      const t = Date.parse(iso);
+      if (Number.isNaN(t)) continue;
+      (byDay[localDayKey(t)] ||= []).push(iso);
+    }
+    const cap = out.config.autoClaim?.maxClaimsPerDay;
+    out.claims = {
+      total: claimLog.length,
+      today: (byDay[today] || []).length,
+      last24h: claimLog.filter((i) => hrsAgo(now, Date.parse(i), 24)).length,
+      last7d: claimLog.filter((i) => hrsAgo(now, Date.parse(i), 24 * 7)).length,
+      remainingToday: Number.isFinite(cap) ? Math.max(0, cap - (byDay[today] || []).length) : null,
+      byDay: Object.entries(byDay)
+        .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+        .slice(0, 30)
+        .map(([day, list]) => ({ day, count: list.length, times: list.slice(-30) })),
+      recent: claimLog.slice(-25).reverse(),
+      last: claimLog[claimLog.length - 1] || null,
+    };
+    out.lastClaimAttemptAt = state.lastClaimAttemptAt || 0;
+    out.lastHeartbeatAt = state.lastHeartbeatAt || 0;
+    out.sessionExpiredAlert = (state.lastSessionAlertAt || 0) > 0;
+    out.stateLoadFailed = !!state.loadFailed;
+
+    out.projects = (out.config.projects || []).map((p) => {
+      const ps = (state.projects || {})[p.id] || {};
+      const checkedAt = ps.checkedAt ? Date.parse(ps.checkedAt) : 0;
+      const av = ps.availability || {};
+      const windows = (Array.isArray(av.windows) ? av.windows : []).slice(-40).reverse();
+      const openWindow = av.windowStart
+        ? { start: av.windowStart, peak: av.peak || 0, openMs: now - av.windowStart }
+        : null;
+
+      // Claims that landed inside each window make the history genuinely useful:
+      // "50 tasks were up for 56 minutes and we got 1" is the story that matters.
+      const claimTimes = (state.claimLog || []).map((i) => Date.parse(i)).filter((n) => !Number.isNaN(n));
+      const withClaims = windows.map((w) => ({
+        ...w,
+        durationMs: Math.max(0, (w.end || 0) - (w.start || 0)),
+        claims: claimTimes.filter((t) => t >= w.start && t <= w.end + 60000).length,
+      }));
+
+      const held = ps.held || null;
+      return {
+        id: p.id,
+        name: p.name,
+        hasClaimable: !!ps.hasClaimable,
+        tasksListed: ps.tasksListed ?? 0,
+        newTaskCount: ps.count || 0,
+        lastCheckedAt: checkedAt || null,
+        lastCheckedAgoSec: checkedAt ? Math.round((now - checkedAt) / 1000) : null,
+        lastNotifyAt: ps.lastNotifyAt || 0,
+        lastHeldNagAt: ps.lastHeldNagAt || 0,
+        lastClaimVerdict: ps.lastClaimVerdict || null,
+        availability: {
+          lastAvailableAt: av.lastAvailableAt || 0,
+          lastAvailableAgoSec: av.lastAvailableAt ? Math.round((now - av.lastAvailableAt) / 1000) : null,
+          open: openWindow,
+          windows: withClaims,
+          windows24h: withClaims.filter((w) => hrsAgo(now, w.end, 24)).length,
+          uptimePct24h: (() => {
+            const cutoff = now - 24 * 3600 * 1000;
+            let ms = 0;
+            for (const w of withClaims) if (w.end > cutoff) ms += Math.min(w.end, now) - Math.max(w.start, cutoff);
+            if (openWindow) ms += now - Math.max(openWindow.start, cutoff);
+            return Math.round((ms / (24 * 3600 * 1000)) * 1000) / 10;
+          })(),
+        },
+        held: held
+          ? {
+              count: held.count,
+              at: held.at,
+              ageSec: held.at ? Math.round((now - held.at) / 1000) : null,
+              tasks: (held.ids || []).map((id) => ({
+                id,
+                short: String(id).slice(0, 8),
+                rework: (held.reworkIds || []).includes(id),
+                url: TASK_URL(id),
+              })),
+              reworkCount: (held.reworkIds || []).length,
+              freeSlots: Number.isFinite(out.config.autoClaim?.maxConcurrentClaimed)
+                ? Math.max(0, out.config.autoClaim.maxConcurrentClaimed - held.count)
+                : null,
+            }
+          : null,
+      };
+    });
+  }
+
+  // --- claim.lock ---
+  try {
+    const raw = await readFile(LOCK_PATH, 'utf8');
+    let lock;
+    try {
+      lock = JSON.parse(raw);
+    } catch {
+      lock = { pid: Number(raw) || 0, ts: 0 };
+    }
+    out.lock = {
+      pid: Number(lock.pid) || 0,
+      ts: Number(lock.ts) || 0,
+      ageSec: lock.ts ? Math.round((now - Number(lock.ts)) / 1000) : null,
+    };
+  } catch {
+    out.lock = null;
+  }
+
+  // --- log tail: events, liveness, health counters ---
+  const lines = await tailLines(LOG_PATH);
+  out.events = parseEvents(lines).slice(0, 120);
+
+  let lastPollAt = 0;
+  const pollTimes = [];
+  const health = { polls: 0, errors: 0, rateLimited: 0, claims: 0, restarts: 0, notifies: 0 };
+  const hourAgo = now - 3600 * 1000;
+  for (const line of lines) {
+    const m = LINE_RE.exec(line);
+    if (!m) continue;
+    const t = Date.parse(m[1]) || 0;
+    const kind = classify(m[2]);
+    if (kind === 'poll') {
+      pollTimes.push(t);
+      if (t > lastPollAt) {
+        lastPollAt = t;
+        out.lastPollSummary = safeJson(m[2].slice(5));
+      }
+    }
+    if (t < hourAgo) continue;
+    if (kind === 'poll') health.polls += 1;
+    else if (kind === 'error') health.errors += 1;
+    else if (kind === 'ratelimit') health.rateLimited += 1;
+    else if (kind === 'claim') health.claims += 1;
+    else if (kind === 'notify') health.notifies += 1;
+    if (/watch started/i.test(m[2])) health.restarts += 1;
+  }
+
+  // Median gap between polls tells you the real cadence, not the configured one.
+  const gaps = [];
+  for (let i = 1; i < pollTimes.length; i++) {
+    const g = pollTimes[i] - pollTimes[i - 1];
+    if (g > 0 && g < 10 * 60 * 1000) gaps.push(g);
+  }
+  gaps.sort((a, b) => a - b);
+  health.medianPollGapSec = gaps.length ? Math.round(gaps[Math.floor(gaps.length / 2)] / 100) / 10 : null;
+  health.windowLabel = 'last hour';
+  out.health = health;
+
+  // Uptime since the most recent "watch started".
+  let startedAt = 0;
+  for (const line of lines) {
+    const m = LINE_RE.exec(line);
+    if (m && /watch started/i.test(m[2])) startedAt = Date.parse(m[1]) || startedAt;
+  }
+  out.startedAt = startedAt || null;
+  out.uptimeSec = startedAt ? Math.round((now - startedAt) / 1000) : null;
+
+  out.lastPollAt = lastPollAt;
+  out.lastPollAgoSec = lastPollAt ? Math.round((now - lastPollAt) / 1000) : null;
+
+  const poll = out.config.pollIntervalSeconds || 90;
+  const lockFresh = out.lock && out.lock.ageSec != null && out.lock.ageSec < 120;
+  const pollFresh = out.lastPollAgoSec != null && out.lastPollAgoSec < Math.max(30, poll * 4);
+  out.alive = !!(pollFresh && (lockFresh || out.lock == null));
+
+  try {
+    out.logSizeBytes = (await stat(LOG_PATH)).size;
+  } catch {
+    out.logSizeBytes = null;
+  }
+
+  return out;
+}
+
+/** Raw-ish log tail for the live log panel. */
+export async function buildLogs({ limit = 400, includePolls = false, q = '' } = {}) {
+  const lines = await tailLines(LOG_PATH);
+  let events = parseEvents(lines, { includePolls });
+  if (q) {
+    const needle = q.toLowerCase();
+    events = events.filter((e) => e.text.toLowerCase().includes(needle));
+  }
+  return { lines: events.slice(0, Math.min(2000, Math.max(1, limit))), total: events.length };
+}
+
+// --- auth -------------------------------------------------------------------
+
+const COOKIE = 'hai_dash';
+
+function safeEq(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  if (x.length !== y.length) return false;
+  return timingSafeEqual(x, y);
+}
+
+function presentedToken(req, url) {
+  const fromQuery = url.searchParams.get('k');
+  if (fromQuery) return fromQuery;
+  const auth = req.headers['x-dash-token'];
+  if (auth) return String(auth);
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === COOKIE) return decodeURIComponent(v.join('='));
+  }
+  return '';
+}
+
+const LOGIN_PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HAI Bot</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d1117;
+ font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;color:#e6edf3}
+form{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:28px;width:min(340px,90vw)}
+h1{margin:0 0 4px;font-size:17px}p{margin:0 0 18px;color:#8b949e;font-size:13px}
+input{width:100%;box-sizing:border-box;padding:11px 13px;border-radius:9px;border:1px solid #30363d;
+ background:#0d1117;color:#e6edf3;font-size:15px}
+button{margin-top:12px;width:100%;padding:11px;border:0;border-radius:9px;background:#2f81f7;color:#fff;
+ font-size:15px;font-weight:600;cursor:pointer}
+</style>
+<form method="GET"><h1>HAI Task Bot</h1><p>Enter the dashboard access token.</p>
+<input name="k" type="password" placeholder="Access token" autofocus autocomplete="current-password">
+<button>Open dashboard</button></form>`;
+
+/**
+ * Start the status dashboard.
+ *
+ * Binds to config.dashboardHost (loopback by default). When a dashboardToken is
+ * set every request must present it, as `?k=`, an `x-dash-token` header, or the
+ * cookie a successful `?k=` sets. That token is the only thing standing between
+ * the public internet and this page once a tunnel is pointed at it, so the
+ * server refuses to bind to a non-loopback address without one.
+ *
+ * Non-blocking; never throws. Returns the server, or null if disabled.
+ */
+export function startDashboard(config) {
+  const port = config?.dashboardPort ?? 7878;
+  if (!port) return null;
+  const host = config?.dashboardHost || '127.0.0.1';
+  const token = config?.dashboardToken || '';
+  const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+
+  if (!loopback && !token) {
+    log(`dashboard: REFUSING to bind ${host}:${port} with no dashboardToken set — staying on 127.0.0.1`);
+    return startDashboard({ ...config, dashboardHost: '127.0.0.1' });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+
+      if (token && !safeEq(presentedToken(req, url), token)) {
+        res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(LOGIN_PAGE);
+        return;
+      }
+
+      const headers = { 'cache-control': 'no-store' };
+      // A correct ?k= gets remembered so refreshes and the API calls work.
+      if (token && url.searchParams.get('k')) {
+        headers['set-cookie'] =
+          `${COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`;
+      }
+
+      if (url.pathname === '/api/status') {
+        const body = JSON.stringify(await buildStatus(config));
+        res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+        res.end(body);
+        return;
+      }
+
+      if (url.pathname === '/api/logs') {
+        const body = JSON.stringify(
+          await buildLogs({
+            limit: Number(url.searchParams.get('limit')) || 400,
+            includePolls: url.searchParams.get('polls') === '1',
+            q: url.searchParams.get('q') || '',
+          }),
+        );
+        res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+        res.end(body);
+        return;
+      }
+
+      if (url.pathname === '/healthz') {
+        const s = await buildStatus(config);
+        res.writeHead(s.alive ? 200 : 503, { ...headers, 'content-type': 'text/plain' });
+        res.end(s.alive ? 'ok' : 'stale');
+        return;
+      }
+
+      if (url.pathname === '/') {
+        res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
+        res.end(PAGE);
+        return;
+      }
+
+      res.writeHead(404, headers);
+      res.end('not found');
+    } catch (e) {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end(String(e).slice(0, 300));
+    }
+  });
+
+  server.on('error', (e) => log('dashboard failed to start', String(e)));
+  server.listen(port, host, () => {
+    log(`dashboard: http://${loopback ? 'localhost' : host}:${port}${token ? ' (token required)' : ''}`);
+  });
+  server.unref?.();
+  return server;
+}

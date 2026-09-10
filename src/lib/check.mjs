@@ -1,0 +1,277 @@
+import { loadState, saveState } from './state.mjs';
+import { sendTelegram, escapeHtml } from './telegram.mjs';
+import { log } from './log.mjs';
+import {
+  openPortal,
+  checkAuth,
+  getClaimableTasks,
+  getClaimedCount,
+  tasksPageUrl,
+  taskKey,
+  taskLabel,
+} from './hai.mjs';
+import { maybeAutoClaim } from './claim.mjs';
+
+const SESSION_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
+const RENOTIFY_COOLDOWN_MS = 10 * 60 * 1000; // don't repeat the same "available" ping within 10 min
+const HELD_NAG_COOLDOWN_MS = 12 * 60 * 60 * 1000; // mention an already-held task's reappearance at most every 12h
+// Refresh the held-task snapshot at least this often even on an idle cycle, so
+// the dashboard can always show what you are holding and what needs a fix.
+const HELD_REFRESH_MS = 60 * 1000;
+const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
+
+const notify = (config, text) =>
+  sendTelegram(config, text).catch((e) => log('telegram send failed', String(e)));
+
+function formatTaskLines(tasks, newKeys) {
+  const lines = [];
+  for (const t of tasks.slice(0, 12)) {
+    const bits = [];
+    if (t?.priorityLevel) bits.push(`priority ${t.priorityLevel}`);
+    if (t?.category) bits.push(String(t.category));
+    if (t?.subCategory) bits.push(String(t.subCategory));
+    const isNew = newKeys.has(taskKey(t));
+    lines.push(`${isNew ? '🆕 ' : '• '}${escapeHtml(taskLabel(t))}${bits.length ? ` <i>(${escapeHtml(bits.join(', '))})</i>` : ''}`);
+  }
+  if (tasks.length > 12) lines.push(`…and ${tasks.length - 12} more`);
+  return lines.join('\n');
+}
+
+// Verdicts where maybeAutoClaim itself already sent the user a Telegram
+// message — checkProject must NOT also send an "available" ping.
+function claimAlreadyMessaged(r) {
+  return r === 'claimed' || r === 'dry-run' || /^(blocked:|no-claim:|uncertain:)/.test(r || '');
+}
+
+async function checkProject(page, config, project, state, allProjectIds, locked, summary) {
+  const res = await getClaimableTasks(page, project.id);
+  const prev = state.projects[project.id] || { keys: [], count: 0 };
+  const prevKeys = new Set(prev.keys || []);
+
+  if (res.status !== 200) {
+    summary.projects[project.name] = `error ${res.status}`;
+    if (res.status === 429) {
+      const wait = Math.min(120, Math.max(15, res.retryAfterSeconds || 30));
+      summary.rateLimitedForSec = Math.max(summary.rateLimitedForSec || 0, wait);
+      log(`project ${project.name}: rate limited (429), backing off ${wait}s`);
+    } else {
+      log(`project ${project.name}: API status ${res.status}`, res.raw || '');
+    }
+    return;
+  }
+
+  // Best-effort local view of which claimable tasks the fellow already holds.
+  // The claimable-list and held-list endpoints don't always key the task id the
+  // same way, so this filter is a hint — the authoritative "is this new" answer
+  // comes from maybeAutoClaim below (it matches on the claim response's own id).
+  let heldIds = null;
+  let heldCount = null; // the raw getClaimedCount result — reused by maybeAutoClaim
+  const heldStale = Date.now() - (prev.held?.at || 0) > HELD_REFRESH_MS;
+  if (res.tasks.length > 0 || heldStale) {
+    try {
+      heldCount = await getClaimedCount(page, project.id);
+      if (heldCount.activeCount != null) heldIds = new Set(heldCount.activeIds || []);
+    } catch {
+      heldIds = null;
+      heldCount = null;
+    }
+  }
+  const heldUnknown = res.tasks.length > 0 && heldIds === null;
+
+  const newTasks = heldIds ? res.tasks.filter((t) => !heldIds.has(taskKey(t))) : res.tasks;
+  const keys = newTasks.map(taskKey);
+  const newKeys = new Set(keys.filter((k) => !prevKeys.has(k)));
+
+  // Run auto-claim first — its verdict drives what (if anything) we notify.
+  let claimResult;
+  if (res.tasks.length > 0) {
+    claimResult = await maybeAutoClaim({
+      page,
+      config,
+      project,
+      state,
+      allProjectIds,
+      locked,
+      claimableTaskIds: res.tasks.map(taskKey),
+      preHeld: heldCount ? { [project.id]: heldCount } : undefined,
+    });
+  }
+
+  const isAlreadyHeld = claimResult === 'already-held' || claimResult === 'needs-fix';
+  // NOTE: 'already-held' / 'needs-fix' describe what the CLAIM ATTEMPT ran into
+  // (the server handed back one of your own bounced tasks). They say nothing
+  // about whether other, genuinely new tasks are queued — so they must NOT
+  // silence the availability ping. Getting that wrong is what kept the bot
+  // quiet through 311 straight polls that each saw 50 claimable tasks.
+  // Whether anything is genuinely new is decided by the held-id filter below.
+  const claimHandled = claimAlreadyMessaged(claimResult);
+
+  // "Genuinely new task available" — the local filter says new AND auto-claim
+  // did not identify it as your own held task, and it didn't already message you.
+  const recentlyNotified = Date.now() - (prev.lastNotifyAt || 0) < RENOTIFY_COOLDOWN_MS;
+  const openedUp = prev.count === 0 && newTasks.length > 0;
+  const grew = newTasks.length > (prev.count || 0);
+  const shouldNotify =
+    !heldUnknown &&
+    !claimHandled &&
+    newTasks.length > 0 &&
+    (openedUp || grew || (newKeys.size > 0 && !recentlyNotified));
+
+  // Your own bounced-back task genuinely needs a fix — one gentle, rate-limited
+  // note. A plain re-handed task (just claimed, normal in-progress) stays silent.
+  const nagDue =
+    claimResult === 'needs-fix' && Date.now() - (prev.lastHeldNagAt || 0) > HELD_NAG_COOLDOWN_MS;
+
+  if (heldUnknown) {
+    log(`project ${project.name}: held-task list unreadable this cycle — deferring to auto-claim verdict`);
+  }
+
+  summary.projects[project.name] = {
+    tasks: res.tasks.length,
+    newTasks: newTasks.length,
+    hasClaimable: res.hasClaimable,
+    new: newKeys.size,
+    notified: shouldNotify,
+    ...(claimResult !== undefined ? { autoClaim: claimResult } : {}),
+    ...(isAlreadyHeld ? { alreadyHeld: true } : {}),
+    ...(heldUnknown ? { heldUnknown: true } : {}),
+  };
+
+  if (shouldNotify) {
+    const header = `🟢 <b>${escapeHtml(project.name)}</b> — ${newTasks.length} claimable task${newTasks.length === 1 ? '' : 's'} available`;
+    await notify(config, `${header}\n\n${formatTaskLines(newTasks, newKeys)}\n\n${tasksPageUrl(project.id)}`);
+    log(`notified: ${project.name} ${newTasks.length} new task(s)`);
+  }
+
+  if (nagDue) {
+    await notify(
+      config,
+      `🔁 <b>${escapeHtml(project.name)}</b>: your existing task is flagged for attention again (likely a build to fix). Nothing new to claim.\n${tasksPageUrl(project.id)}`,
+    );
+    log(`notified: ${project.name} already-held task needs attention`);
+  }
+
+  // --- availability history -------------------------------------------------
+  // An "availability window" is a continuous stretch where the portal listed at
+  // least one claimable task. Closed windows are what the dashboard graphs, and
+  // lastAvailableAt answers "when was there last anything to claim?".
+  const nowMs = Date.now();
+  const avail = { ...(prev.availability || { lastAvailableAt: 0, windowStart: 0, peak: 0, windows: [] }) };
+  avail.windows = Array.isArray(avail.windows) ? avail.windows : [];
+  if (res.tasks.length > 0) {
+    if (!avail.windowStart) {
+      avail.windowStart = nowMs;
+      avail.peak = 0;
+    }
+    avail.peak = Math.max(avail.peak || 0, res.tasks.length);
+    avail.lastAvailableAt = nowMs;
+  } else if (avail.windowStart) {
+    avail.windows = [
+      ...avail.windows,
+      { start: avail.windowStart, end: avail.lastAvailableAt || nowMs, peak: avail.peak || 0 },
+    ].slice(-MAX_WINDOWS);
+    avail.windowStart = 0;
+    avail.peak = 0;
+  }
+
+  state.projects[project.id] = {
+    // On a heldUnknown cycle the new/held split is unreliable — keep the last
+    // good classification rather than persisting an unfiltered snapshot.
+    keys: heldUnknown ? prev.keys || [] : keys,
+    count: heldUnknown ? prev.count || 0 : newTasks.length,
+    tasksListed: res.tasks.length,
+    hasClaimable: res.hasClaimable,
+    checkedAt: new Date().toISOString(),
+    lastNotifyAt: shouldNotify ? Date.now() : prev.lastNotifyAt || 0,
+    lastHeldNagAt: nagDue ? Date.now() : prev.lastHeldNagAt || 0,
+    availability: avail,
+    held:
+      heldCount && heldCount.activeCount != null
+        ? {
+            count: heldCount.activeCount,
+            ids: heldCount.activeIds || [],
+            reworkIds: heldCount.reworkIds || [],
+            at: nowMs,
+          }
+        : prev.held || null,
+    lastClaimVerdict: claimResult !== undefined ? { verdict: claimResult, at: nowMs } : prev.lastClaimVerdict || null,
+  };
+}
+
+/**
+ * One polling pass over all configured projects, run against an already-open
+ * `page`. The page is NOT navigated on every call — only on the very first
+ * call (page still blank) or when the auth check actually fails — so a tight
+ * poll interval isn't dominated by full page-load overhead. Every other check
+ * is just two small same-origin API fetches per project via page.evaluate.
+ *
+ * The caller owns the page's lifecycle (create it once, reuse it across
+ * cycles, close it on shutdown). `locked` is whether this process holds the
+ * claim lock (only the holder may auto-claim). Returns a short status object
+ * for logging.
+ */
+export async function runCheck(page, config, locked = false) {
+  const state = await loadState();
+  const summary = { authenticated: true, projects: {} };
+  const allProjectIds = config.projects.map((p) => p.id);
+
+  if (state.loadFailed) {
+    log('state.json unreadable (and no usable backup) — this cycle will not claim');
+    summary.stateLoadFailed = true;
+  }
+
+  try {
+    let auth = await checkAuth(page);
+    if (auth !== 'ok') {
+      // Covers both a genuine session expiry and the very first call on a
+      // fresh page that has never been navigated anywhere yet.
+      await openPortal(page);
+      auth = await checkAuth(page);
+    }
+
+    if (auth !== 'ok') {
+      summary.authenticated = auth;
+      if (auth === 'expired') {
+        const now = Date.now();
+        if (now - (state.lastSessionAlertAt || 0) > SESSION_ALERT_COOLDOWN_MS) {
+          state.lastSessionAlertAt = now;
+          if (!state.loadFailed) await saveState(state);
+          await notify(
+            config,
+            '⚠️ <b>HAI task bot</b>: the portal session has expired.\nRun <code>npm run login</code> on the PC to sign back in.',
+          );
+        }
+      } else {
+        log('auth check inconclusive, will retry next cycle');
+      }
+      return summary;
+    }
+
+    for (const project of config.projects) {
+      try {
+        await checkProject(page, config, project, state, allProjectIds, locked, summary);
+      } catch (e) {
+        summary.projects[project.name] = { error: String(e).slice(0, 140) };
+        log(`project ${project.name} failed`, String(e?.stack || e));
+      }
+    }
+
+    state.lastSessionAlertAt = 0; // healthy session resets the cooldown
+    return summary;
+  } finally {
+    // Always flush partial progress (unless the ledger was unreadable).
+    if (!state.loadFailed) await saveState(state).catch((e) => log('saveState failed', String(e)));
+  }
+}
+
+export async function maybeHeartbeat(config) {
+  if (!config.heartbeatHours) return;
+  const state = await loadState();
+  if (state.loadFailed) return;
+  const now = Date.now();
+  if (now - (state.lastHeartbeatAt || 0) < config.heartbeatHours * 3600 * 1000) return;
+  state.lastHeartbeatAt = now;
+  await saveState(state);
+  const names = config.projects.map((p) => p.name).join(', ');
+  await notify(config, `💤 HAI task bot still watching: ${escapeHtml(names)}`);
+}
