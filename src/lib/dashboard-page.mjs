@@ -446,9 +446,9 @@ function start(){
 $('powerBtn').addEventListener('click', async () => {
   const btn = $('powerBtn');
   const turningOff = btn.dataset.state === 'on';
-  if (turningOff && !confirm('Pause auto-claiming?
-
-The bot keeps monitoring and alerting, it just stops claiming.')) return;
+  // Single line on purpose: this whole page is a JS template literal, so a \\n
+  // here would be unescaped into a real newline and break the string.
+  if (turningOff && !confirm('Pause auto-claiming? The bot keeps monitoring and alerting, it just stops claiming.')) return;
   btn.disabled = true;
   $('powerTxt').textContent = turningOff ? 'Pausing…' : 'Resuming…';
   try {
