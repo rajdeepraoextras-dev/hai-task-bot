@@ -664,3 +664,53 @@ test('a genuine non-transient failure still alarms', async () => {
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'no-claim:400');
   assert.match(drainMessages(), /did not take/i, 'a real 4xx is still worth telling the user about');
 });
+
+// --- the dashboard on/off switch -----------------------------------------
+
+const { readPause, setPause } = await import('./pause.mjs');
+const PAUSE_FILE = path.join(path.dirname(STATE_PATH), 'pause.json');
+
+test('switch OFF: tasks are available but nothing is claimed, and no claim request is sent', async () => {
+  await setPause(true);
+  try {
+    const { page, calls } = countingPage({ claimableIds: FRESH, heldByProject: { [PID]: 0 } });
+    const s = await runCheck(page, config(), true);
+    assert.equal(s.projects['Project Dynamo'].autoClaim, 'paused');
+    assert.equal(calls.claim, 0, 'a paused bot must not spend requests on claiming');
+    assert.equal(s.hot, undefined, 'paused is not "hot" — no point racing for something we will not take');
+    const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+    assert.deepEqual(persisted.claimLog, []);
+  } finally {
+    await setPause(false);
+  }
+});
+
+test('switch ON again: claiming resumes', async () => {
+  await setPause(true);
+  await setPause(false);
+  const { page, calls } = countingPage({ claimableIds: FRESH, heldByProject: { [PID]: 0 } });
+  const s = await runCheck(page, config(), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
+  assert.ok(calls.claim > 0);
+});
+
+test('switch state survives a restart (it is on disk, not in memory)', async () => {
+  await setPause(true);
+  try {
+    assert.equal((await readPause()).paused, true);
+    const raw = JSON.parse(await readFile(PAUSE_FILE, 'utf8'));
+    assert.equal(raw.paused, true);
+    assert.ok(raw.since > 0, 'records when it was switched off');
+  } finally {
+    await setPause(false);
+  }
+});
+
+test('a corrupt switch file fails OPEN — an unreadable toggle must not wedge the bot off', async () => {
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(PAUSE_FILE, 'not json at all');
+  assert.equal((await readPause()).paused, false, 'garbage means keep working, never silently stay off');
+  const page = fakePage({ claimableIds: FRESH, heldByProject: { [PID]: 0 } });
+  const s = await runCheck(page, config(), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
+});

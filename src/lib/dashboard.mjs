@@ -6,6 +6,7 @@ import { STATE_PATH, LOG_PATH, DATA_DIR, CONFIG_PATH } from './paths.mjs';
 import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
+import { readPause, setPause } from './pause.mjs';
 import { getCiFor, refreshCi } from './github.mjs';
 import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 
@@ -141,6 +142,7 @@ export async function buildStatus(config) {
     out.lastHeartbeatAt = state.lastHeartbeatAt || 0;
     out.sessionExpiredAlert = (state.lastSessionAlertAt || 0) > 0;
     out.stateLoadFailed = !!state.loadFailed;
+    out.pause = await readPause();
 
     // GitHub CI for the repos behind the held tasks. Cached with a background
     // refresh, so a dashboard load never waits on the GitHub API.
@@ -480,6 +482,43 @@ export function startDashboard(config) {
             res.writeHead(500, { ...headers, 'content-type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ error: String(e?.message || e).slice(0, 200) }));
           }
+          return;
+        }
+        res.writeHead(405, headers);
+        res.end('method not allowed');
+        return;
+      }
+
+      // On/off switch. Pauses CLAIMING only: polling, notifications, the
+      // dashboard and the tunnel keep running, which is what makes it possible
+      // to switch back on from a phone.
+      if (url.pathname === '/api/pause') {
+        if (req.method === 'GET') {
+          res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(await readPause()));
+          return;
+        }
+        if (req.method === 'POST') {
+          const chunks = [];
+          for await (const c of req) {
+            chunks.push(c);
+            if (Buffer.concat(chunks).length > 8192) break;
+          }
+          let want = null;
+          try {
+            want = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}').paused;
+          } catch {
+            /* fall through to the 400 below */
+          }
+          if (typeof want !== 'boolean') {
+            res.writeHead(400, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'body must be {"paused": true|false}' }));
+            return;
+          }
+          const out = await setPause(want);
+          log(`dashboard: auto-claim ${want ? 'PAUSED' : 'RESUMED'}`);
+          res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(out));
           return;
         }
         res.writeHead(405, headers);

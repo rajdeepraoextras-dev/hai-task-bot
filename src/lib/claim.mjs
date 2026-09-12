@@ -8,6 +8,7 @@ import {
   claimedTaskUrl,
   tasksPageUrl,
 } from './hai.mjs';
+import { readPause } from './pause.mjs';
 import { sendTelegram, escapeHtml } from './telegram.mjs';
 import { log } from './log.mjs';
 
@@ -122,6 +123,12 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   const ac = config.autoClaim;
   if (!ac || !ac.enabled) return 'disabled';
   if (!ac.projects.includes(project.id)) return 'not-configured';
+
+  // The dashboard's on/off switch. Checked first so a paused bot spends no
+  // requests on claiming at all. Notifications and the dashboard keep running,
+  // which is what lets you switch it back on from your phone.
+  const pause = await readPause();
+  if (pause.paused) return 'paused';
 
   const now = new Date();
   state.claims[project.id] ||= { lastBlockedNotifyAt: 0 };

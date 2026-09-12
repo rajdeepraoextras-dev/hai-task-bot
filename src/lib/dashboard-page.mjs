@@ -44,6 +44,13 @@ header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18p
 .pill.live{color:var(--green)} .pill.warn{color:var(--amber)} .pill.dead{color:var(--red)}
 @keyframes pulse{50%{box-shadow:0 0 0 7px rgba(63,185,80,0)}}
 .spacer{flex:1}
+button.power{cursor:pointer;font-family:Poppins;font-weight:600;letter-spacing:.02em;
+  transition:background .15s,border-color .15s,color .15s}
+button.power[data-state="on"]{color:var(--green);border-color:rgba(63,185,80,.45)}
+button.power[data-state="off"]{color:var(--amber);border-color:rgba(210,153,34,.5);
+  background:rgba(210,153,34,.12)}
+button.power:disabled{opacity:.5;cursor:wait}
+button.power:hover:not(:disabled){background:rgba(255,255,255,.07)}
 .meta{font-size:12px;color:var(--faint);font-family:var(--mono)}
 
 /* banners */
@@ -129,6 +136,7 @@ footer{margin-top:20px;font-size:11.5px;color:var(--faint);font-family:var(--mon
   <header>
     <h1>HAI Task Bot</h1>
     <span id="pill" class="pill"><span class="dot"></span><span id="pilltxt">connecting</span></span>
+    <button id="powerBtn" class="pill power" type="button">&#9211; <span id="powerTxt">&hellip;</span></button>
     <a href="/prs" class="pill" style="color:var(--blue);text-decoration:none">PR pipelines &rarr;</a>
     <span class="spacer"></span>
     <span class="meta" id="clock"></span>
@@ -259,8 +267,25 @@ async function tick(){
   $('pilltxt').textContent = d.alive ? 'running' : stale ? 'stale' : 'down';
   $('clock').textContent = 'up ' + upStr(d.uptimeSec) + ' · polled ' + agoStr(d.lastPollAgoSec);
 
+  // on/off switch
+  const paused = !!(d.pause && d.pause.paused);
+  const pb = $('powerBtn');
+  pb.dataset.state = paused ? 'off' : 'on';
+  $('powerTxt').textContent = paused ? 'Claiming OFF' : 'Claiming ON';
+  pb.title = paused
+    ? 'Auto-claim is paused. Monitoring and alerts still run. Click to resume.'
+    : 'Auto-claim is live. Click to pause claiming (monitoring keeps running).';
+
   // banners
   const b = [];
+  if (paused) {
+    b.push([
+      'warn',
+      'Auto-claim is switched OFF.',
+      'The bot is still polling and will still alert you, but it will not claim anything.' +
+        (d.pause.since ? ' Paused ' + agoStr(Math.round((d.now - d.pause.since) / 1000)) + '.' : ''),
+    ]);
+  }
   if (!d.alive) b.push(['err','Bot is not polling.','Last poll ' + agoStr(d.lastPollAgoSec) + '. Check that the scheduled task is running on the PC.']);
   if (d.sessionExpiredAlert) b.push(['err','Portal session expired.','Run <code>npm run login</code> on the PC to sign back in.']);
   if (d.stateLoadFailed) b.push(['err','State file unreadable.','Auto-claim is paused until it recovers.']);
@@ -418,6 +443,27 @@ function start(){
   t1 = setInterval(tick, 4000);
   t2 = setInterval(tickLog, 4000);
 }
+$('powerBtn').addEventListener('click', async () => {
+  const btn = $('powerBtn');
+  const turningOff = btn.dataset.state === 'on';
+  if (turningOff && !confirm('Pause auto-claiming?
+
+The bot keeps monitoring and alerting, it just stops claiming.')) return;
+  btn.disabled = true;
+  $('powerTxt').textContent = turningOff ? 'Pausing…' : 'Resuming…';
+  try {
+    await fetch('/api/pause', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paused: turningOff }),
+    });
+  } catch (e) {
+    alert('Could not reach the bot: ' + e);
+  }
+  btn.disabled = false;
+  tick();
+});
+
 $('q').addEventListener('input', () => { clearTimeout(window._d); window._d = setTimeout(tickLog, 250); });
 $('polls').addEventListener('change', tickLog);
 // Stop hammering the server while the tab is in the background on a phone.

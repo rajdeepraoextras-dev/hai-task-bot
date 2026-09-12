@@ -127,7 +127,8 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     claimResult !== 'needs-fix' &&
     claimResult !== 'already-held' &&
     claimResult !== 'disabled' &&
-    claimResult !== 'not-configured'
+    claimResult !== 'not-configured' &&
+    claimResult !== 'paused'
   ) {
     summary.hot = true;
   }

@@ -62,6 +62,7 @@ practical. It only re-navigates when the auth check actually fails.
 | `src/lib/github.mjs` | task -> GitHub repo -> PR -> check runs, cached |
 | `src/lib/prs.mjs` | backend for the PR Pipeline Monitor: /api/prs and /api/labels |
 | `src/web/pr-monitor.html` | the PR Pipeline Monitor page (vendored from pr-pipeline-monitor) |
+| `src/lib/pause.mjs` | the dashboard's on/off switch for claiming |
 | `src/lib/tunnel.mjs` | Cloudflare quick tunnel supervisor |
 | `src/probe.mjs` | read-only mapper of the tRPC procedure surface |
 | `data/` | state, logs, browser profile, lock. Gitignored, never committed. |
@@ -230,6 +231,24 @@ Labels ("Fresh task" / "Stale Task") live in `labels.json` on main in the
 `pr-pipeline-monitor` repo, so they follow you across devices. `GET /api/labels`
 reads it; `POST` commits it, and that is the one and only write this bot ever
 makes to GitHub — it fires solely when you click save in the UI.
+
+### On/off switch
+
+The header carries a **Claiming ON / Claiming OFF** button, so you can stop the
+bot claiming from your phone.
+
+It pauses **claiming only**. Polling, Telegram alerts, the dashboard and the
+tunnel all keep running, which is exactly what makes it possible to switch back
+on remotely: killing the process would take the dashboard down with it.
+
+State lives in `data/pause.json`, written only by the dashboard and read by the
+claim path each cycle. That keeps it out of `config.json` (read once at startup,
+so it would need a restart) and out of `state.json` (rewritten by the poll loop
+every cycle, so the dashboard writing it would race the bot). It survives
+restarts, and a corrupt or unreadable file **fails open** — an unreadable toggle
+must never silently wedge the bot off.
+
+`GET /api/pause` reads it, `POST /api/pause {"paused":true|false}` sets it.
 
 ### Access token
 
