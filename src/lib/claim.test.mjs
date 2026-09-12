@@ -312,7 +312,7 @@ test('lost response: claimNextTask throws but server count rose => counted as cl
   assert.equal(s.claimLog.length, 1);
 });
 
-test('claimNextTask throws and count did NOT rise => no-claim, but spacing clock advanced (write-ahead)', async () => {
+test('claim throws and count did NOT rise => transient retry, but spacing clock advanced (write-ahead)', async () => {
   const s = freshState();
   const r = await maybeAutoClaim({
     page: fakePage({ counts: [1, 0, 1], claimThrows: true }),
@@ -322,8 +322,10 @@ test('claimNextTask throws and count did NOT rise => no-claim, but spacing clock
     allProjectIds: ALL,
     locked: true,
   });
-  assert.match(r, /^no-claim/);
-  assert.equal(s.claimLog.length, 0);
+  // A transport failure is transient: the loop comes straight back, so this
+  // reports retry rather than firing a Telegram alarm on every blip.
+  assert.match(r, /^retry:/);
+  assert.equal(s.claimLog.length, 0, 'nothing counted as claimed');
   assert.ok(s.lastClaimAttemptAt > 0, 'write-ahead advanced the spacing clock despite the throw');
   const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
   assert.ok(persisted.lastClaimAttemptAt > 0);

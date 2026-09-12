@@ -610,3 +610,57 @@ test('economy: a hot cycle reuses a recent held snapshot instead of re-reading i
   await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
   assert.equal(calls.held, afterFirst, 'the next two cycles reused the snapshot, spending nothing on it');
 });
+
+// --- 2026-09-12: a stray 500 inside a volley ------------------------------
+// Live log: "volley of 6 - 0 won, 5 lost to other fellows" immediately followed
+// by "no claim (HTTP 500)". One flaky response outranked five confirmed
+// collisions and sent the user a false "auto-claim did not take" alarm.
+
+const SERVER_ERR = {
+  status: 500, ok: false, serverConfirmed: false, claimedId: null,
+  claimedTaskStatus: null, link: null, error: 'Internal server error', raw: '{}',
+};
+const RACE_LOST = {
+  status: 409, ok: false, serverConfirmed: false, claimedId: null,
+  claimedTaskStatus: null, link: null, error: 'already has an active claim', raw: '',
+};
+
+function volleyPage(responses) {
+  const ids = Array.from({ length: 8 }, (_, i) => U(600 + i));
+  const page = fakePage({ claimableIds: ids, heldByProject: { [PID]: 0 } });
+  const inner = page.evaluate.bind(page);
+  let i = 0;
+  page.evaluate = async (fn, arg) => {
+    if (fn.toString().includes('task.claimTask')) return responses[i++ % responses.length];
+    return inner(fn, arg);
+  };
+  return page;
+}
+
+test('a 500 among lost races is reported as a lost race, not a server failure', async () => {
+  // five collisions and one 500, exactly the shape seen in production
+  const page = volleyPage([RACE_LOST, RACE_LOST, RACE_LOST, RACE_LOST, RACE_LOST, SERVER_ERR]);
+  const s = await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  const msgs = drainMessages();
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'lost-race');
+  assert.doesNotMatch(msgs, /did not take/i, 'must NOT alarm: losing races is normal contention');
+});
+
+test('a volley of pure server errors retries quietly instead of alarming', async () => {
+  const page = volleyPage([SERVER_ERR]);
+  const s = await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  const msgs = drainMessages();
+  assert.match(s.projects['Project Dynamo'].autoClaim, /^retry:500$/);
+  assert.doesNotMatch(msgs, /did not take/i, 'transient 5xx must not fire a Telegram per retry');
+  const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  assert.deepEqual(persisted.claimLog, [], 'nothing counted as claimed');
+});
+
+test('a genuine non-transient failure still alarms', async () => {
+  const bad = { status: 400, ok: false, serverConfirmed: false, claimedId: null,
+    claimedTaskStatus: null, link: null, error: 'Bad Request', raw: '{}' };
+  const page = volleyPage([bad]);
+  const s = await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'no-claim:400');
+  assert.match(drainMessages(), /did not take/i, 'a real 4xx is still worth telling the user about');
+});

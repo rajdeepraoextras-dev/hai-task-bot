@@ -229,6 +229,8 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   let res;
   let tried = 0;
   let wins = [];
+  let lostCount = 0;
+  let errCount = 0;
   try {
     if (targeted) {
       // Fire the whole volley AT ONCE.
@@ -259,11 +261,13 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         ),
       );
       wins = results.filter((r) => r.serverConfirmed && !lostTheRace(r));
-      const lost = results.filter(lostTheRace).length;
+      lostCount = results.filter(lostTheRace).length;
+      errCount = results.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
       res = wins[0] || results.find((r) => !lostTheRace(r)) || results[0];
       if (tried > 1) {
         log(
-          `autoclaim: volley of ${tried} on ${project.name} — ${wins.length} won, ${lost} lost to other fellows`,
+          `autoclaim: volley of ${tried} on ${project.name} — ${wins.length} won, ` +
+            `${lostCount} lost to other fellows${errCount ? `, ${errCount} server error(s)` : ''}`,
         );
       }
     } else {
@@ -371,13 +375,26 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     return `uncertain:${res.status}`;
   }
   // Losing every race is normal during a busy surge and is not a fault worth a
-  // Telegram alert every 10 seconds — the availability ping already told the
-  // user tasks are up. Log it and move on.
-  if (lostTheRace(res)) {
+  // Telegram alert every couple of seconds — the availability ping already told
+  // the user tasks are up. Log it and move on.
+  //
+  // A volley that lost races AND caught a stray error is still, honestly, a lost
+  // race: one flaky response among six does not outrank five confirmed
+  // collisions, and reporting it as a server failure sent a false alarm.
+  if (lostTheRace(res) || lostCount > 0) {
     log(
-      `autoclaim: lost all ${tried} race(s) on ${project.name} — other fellows claimed those tasks first`,
+      `autoclaim: lost ${lostCount}/${tried} race(s) on ${project.name} — other fellows claimed those tasks first` +
+        (errCount ? ` (plus ${errCount} server error(s))` : ''),
     );
     return 'lost-race';
+  }
+
+  // 5xx and transport failures are transient, and while the board is hot we come
+  // straight back and try again within a couple of seconds. Alarming on those
+  // would mean a Telegram message per retry, so log and let the next cycle run.
+  if (res.status >= 500 || res.status === 0) {
+    log(`autoclaim: transient failure on ${project.name} (HTTP ${res.status}), retrying next cycle`, res.raw || '');
+    return `retry:${res.status}`;
   }
 
   const detail = res.error ? `, ${escapeHtml(String(res.error).slice(0, 120))}` : '';
