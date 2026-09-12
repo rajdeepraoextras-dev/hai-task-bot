@@ -1,6 +1,41 @@
 // All calls run *inside the page* via page.evaluate so they inherit the
 // logged-in session cookies for ai.joinhandshake.com (same-origin fetch).
 
+// --- request budget --------------------------------------------------------
+// The portal allows roughly 60 requests/minute and answers a burst over that
+// with a 429 carrying a 15-120s Retry-After. During a task surge that penalty is
+// fatal: it hands the whole queue to everyone else. So every call goes through a
+// sliding-window limiter that keeps us just under the line and spends the budget
+// on claims rather than on eating retry penalties.
+// HAI_BOT_REQ_LIMIT=0 disables the limiter (the test suite drives these calls
+// against a fake page far faster than any real minute and must not be throttled).
+const REQ_LIMIT = Number(process.env.HAI_BOT_REQ_LIMIT ?? 52);
+const REQ_WINDOW_MS = 60_000;
+const stamps = [];
+
+function trim(now) {
+  while (stamps.length && now - stamps[0] > REQ_WINDOW_MS) stamps.shift();
+}
+
+async function budget() {
+  if (!(REQ_LIMIT > 0)) return;
+  for (;;) {
+    const now = Date.now();
+    trim(now);
+    if (stamps.length < REQ_LIMIT) {
+      stamps.push(now);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, Math.max(40, REQ_WINDOW_MS - (now - stamps[0]) + 15)));
+  }
+}
+
+/** How much of the per-minute budget is spoken for, for the dashboard. */
+export function requestBudget() {
+  trim(Date.now());
+  return { used: stamps.length, limit: REQ_LIMIT };
+}
+
 const PROJECTS_URL = 'https://ai.joinhandshake.com/fellow/projects';
 const TRPC = 'https://ai.joinhandshake.com/api/trpc';
 
@@ -38,6 +73,7 @@ export async function checkAuth(page) {
   if (url.hostname !== 'ai.joinhandshake.com') return 'expired';
   if (/^\/(auth|access|login|sign[_-]?in)/i.test(url.pathname)) return 'expired';
 
+  await budget();
   return page.evaluate(async (base) => {
     try {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
@@ -65,6 +101,7 @@ export async function isAuthenticated(page) {
  * Returns { status, hasClaimable, tasks, retryAfterSeconds, raw }.
  */
 export async function getClaimableTasks(page, projectId) {
+  await budget();
   return page.evaluate(
     async ({ base, projectId }) => {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
@@ -113,6 +150,7 @@ export async function getClaimableTasks(page, projectId) {
  * shape. Callers MUST treat activeCount == null as "unknown -> do not claim".
  */
 export async function getClaimedCount(page, projectId) {
+  await budget();
   return page.evaluate(
     async ({ base, projectId }) => {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
@@ -206,6 +244,7 @@ export async function getClaimedCount(page, projectId) {
 let cachedProfileId = null;
 export async function getSelfProfileId(page) {
   if (cachedProfileId) return cachedProfileId;
+  await budget();
   const id = await page.evaluate(async (base) => {
     try {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
@@ -235,6 +274,7 @@ export async function getSelfProfileId(page) {
  * Returns the same shape as claimNextTask so callers can treat them alike.
  */
 export async function claimTask(page, taskId, claimerId) {
+  await budget();
   return page.evaluate(
     async ({ base, taskId, claimerId }) => {
       let r;
@@ -290,6 +330,7 @@ export async function claimTask(page, taskId, claimerId) {
  * note on claimTask for why "next" is a trap once you have rework outstanding.
  */
 export async function claimNextTask(page, projectId) {
+  await budget();
   return page.evaluate(
     async ({ base, projectId }) => {
       const r = await fetch(`${base}/task.claimNextTask?batch=1`, {

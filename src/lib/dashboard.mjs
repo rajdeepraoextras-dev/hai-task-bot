@@ -5,6 +5,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { STATE_PATH, LOG_PATH, DATA_DIR, CONFIG_PATH } from './paths.mjs';
 import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
+import { requestBudget } from './hai.mjs';
 import { getCiFor, refreshCi } from './github.mjs';
 import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 
@@ -293,6 +294,7 @@ export async function buildStatus(config) {
   gaps.sort((a, b) => a - b);
   health.medianPollGapSec = gaps.length ? Math.round(gaps[Math.floor(gaps.length / 2)] / 100) / 10 : null;
   health.windowLabel = 'last hour';
+  health.budget = requestBudget(); // portal requests used in the trailing minute
   out.health = health;
 
   // Uptime since the most recent "watch started".

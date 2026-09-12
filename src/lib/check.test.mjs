@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { rm, mkdir, readFile } from 'node:fs/promises';
 
+process.env.HAI_BOT_REQ_LIMIT = '0'; // never throttle the fake page
 process.env.HAI_BOT_DATA_DIR = path.join(os.tmpdir(), 'hai-bot-check-test-' + process.pid);
 
 const realFetch = globalThis.fetch;
@@ -45,6 +46,10 @@ function fakePage({
   targetedClaims = [], // records the taskIds passed to task.claimTask
 }) {
   const held = { ...heldByProject };
+  // Copy the id lists: a successful claim appends to them, exactly as the real
+  // server would, so the post-claim reconcile actually sees the count rise.
+  // (Copying also stops one test's mutation leaking into the next.)
+  const heldIds = Object.fromEntries(Object.entries(heldIdsByProject).map(([k, v]) => [k, [...v]]));
   let url = 'about:blank'; // matches a freshly-created, never-navigated page
   const claimTaskList =
     claimableTaskObjects ||
@@ -74,10 +79,10 @@ function fakePage({
       if (src.includes('listClaimedTasksForFellow')) {
         if (heldCountRead !== 200) return { status: heldCountRead, activeCount: null, activeIds: [], raw: 'err' };
         const id = arg.projectId;
-        const ids = heldIdsByProject[id] || [];
+        const ids = heldIds[id] || [];
         return {
           status: 200,
-          activeCount: heldIdsByProject[id] ? ids.length : (held[id] ?? 0),
+          activeCount: heldIds[id] ? ids.length : (held[id] ?? 0),
           activeIds: ids,
           reworkIds: reworkIdsByProject[id] || [],
           raw: undefined,
@@ -86,7 +91,10 @@ function fakePage({
       if (src.includes('task.claimTask')) {
         targetedClaims.push(arg.taskId);
         if (claimResult) return claimResult;
-        if (claimAdds) held[PID] = (held[PID] ?? 0) + 1;
+        if (claimAdds) {
+          held[PID] = (held[PID] ?? 0) + 1;
+          if (heldIds[PID] && !heldIds[PID].includes(arg.taskId)) heldIds[PID].push(arg.taskId);
+        }
         return {
           status: 200, ok: true, targeted: true, serverConfirmed: true,
           claimedId: arg.taskId, claimedTaskStatus: null,
@@ -337,10 +345,12 @@ test('incident: with every held task in rework, a genuinely new task is claimed 
   });
   const s = await runCheck(page, config(), true);
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
-  assert.equal(targetedClaims.length, 1, 'one targeted claim');
-  assert.ok(FRESH.includes(targetedClaims[0]), 'claimed a specific new task, not "next"');
+  assert.ok(targetedClaims.length >= 1, 'claimed by id, not via "next"');
+  for (const id of targetedClaims) assert.ok(FRESH.includes(id), 'every target was a genuinely new task');
   const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
-  assert.equal(persisted.claimLog.length, 1);
+  // The volley can win more than one, and the ledger must record each win so the
+  // daily cap stays honest.
+  assert.equal(persisted.claimLog.length, targetedClaims.length, 'one ledger entry per task won');
 });
 
 test('incident: a task we already hold is never chosen as the claim target', async () => {
@@ -352,9 +362,31 @@ test('incident: a task we already hold is never chosen as the claim target', asy
     targetedClaims,
   });
   await runCheck(page, config(), true);
-  assert.equal(targetedClaims.length, 1, 'one targeted claim');
-  assert.ok(FRESH.includes(targetedClaims[0]), 'took a fresh task');
+  assert.ok(targetedClaims.length >= 1, 'claimed something');
+  for (const id of targetedClaims) assert.ok(FRESH.includes(id), 'took only fresh tasks');
   for (const h of HELD_REWORK) assert.ok(!targetedClaims.includes(h), 'never targets a held task');
+});
+
+test('volley: is bounded by free concurrent slots, not by how many tasks are listed', async () => {
+  const many = Array.from({ length: 12 }, (_, i) => U(200 + i));
+  const targetedClaims = [];
+  const page = fakePage({
+    claimableIds: many,
+    // 8 of 10 slots already used -> at most 2 may be taken
+    heldByProject: { [PID]: 8 },
+    targetedClaims,
+  });
+  await runCheck(page, config({ maxConcurrentClaimed: 10, maxClaimsPerDay: 50 }), true);
+  assert.ok(targetedClaims.length <= 2, 'never fires more claims than there are free slots, got ' + targetedClaims.length);
+  assert.ok(targetedClaims.length >= 1, 'but does use the slots it has');
+});
+
+test('volley: is bounded by remaining daily headroom', async () => {
+  const many = Array.from({ length: 12 }, (_, i) => U(300 + i));
+  const targetedClaims = [];
+  const page = fakePage({ claimableIds: many, heldByProject: { [PID]: 0 }, targetedClaims });
+  await runCheck(page, config({ maxConcurrentClaimed: 10, maxClaimsPerDay: 2 }), true);
+  assert.ok(targetedClaims.length <= 2, 'respects the daily cap, got ' + targetedClaims.length);
 });
 
 test('incident: a needs-fix verdict no longer silences the "tasks available" ping', async () => {
@@ -533,4 +565,48 @@ test('held timing: per-task status, build and time limit survive into state', as
   assert.equal(row.buildStatus, 'failing');
   assert.equal(row.timeLimitSec, 36000);
   assert.deepEqual(st.projects[PID].held.reworkIds, [U(3)], 'rework detected from status');
+});
+
+// --- request budget economy ----------------------------------------------
+// The portal allows ~60 requests/minute. During a surge the loop runs many times
+// a minute, so every request spent on bookkeeping is one not spent on a claim.
+
+function countingPage(opts) {
+  const calls = { list: 0, held: 0, claim: 0 };
+  const page = fakePage(opts);
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    const src = fn.toString();
+    if (src.includes('getAllClaimableTasksForFellow')) calls.list += 1;
+    else if (src.includes('listClaimedTasksForFellow')) calls.held += 1;
+    else if (src.includes('task.claimTask')) calls.claim += 1;
+    return inner(fn, arg);
+  };
+  return { page, calls };
+}
+
+test('economy: a volley that loses every race does not spend a request reconciling', async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => U(400 + i));
+  const { page, calls } = countingPage({ claimableIds: ids, heldByProject: { [PID]: 0 } });
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    if (fn.toString().includes('task.claimTask')) {
+      return { status: 409, ok: false, serverConfirmed: false, claimedId: null,
+        claimedTaskStatus: null, link: null, error: 'already has an active claim', raw: '' };
+    }
+    return inner(fn, arg);
+  };
+  const s = await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'lost-race');
+  assert.equal(calls.held, 1, 'read the held list once, and did NOT re-read it to confirm nothing happened');
+});
+
+test('economy: a hot cycle reuses a recent held snapshot instead of re-reading it', async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => U(500 + i));
+  const { page, calls } = countingPage({ claimableIds: ids, heldByProject: { [PID]: 9 } });
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  const afterFirst = calls.held;
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(calls.held, afterFirst, 'the next two cycles reused the snapshot, spending nothing on it');
 });

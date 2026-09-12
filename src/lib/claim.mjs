@@ -228,19 +228,44 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
 
   let res;
   let tried = 0;
+  let wins = [];
   try {
     if (targeted) {
-      // Every fellow polling this queue gets the SAME list in the same order, so
-      // always going for its head means everyone races for one task and most
-      // lose. Shuffle, and when the server says 409 (someone claimed it first)
-      // move straight to the next candidate rather than burning the whole poll
-      // interval on one collision. The API marks these isIgnorable.
-      for (const id of shuffled(targets).slice(0, MAX_CLAIM_ATTEMPTS)) {
-        tried += 1;
-        res = await claimTask(page, id, claimerId);
-        if (!lostTheRace(res)) break;
+      // Fire the whole volley AT ONCE.
+      //
+      // Sequential retries cost a full round trip each: six of them burned 2.5s
+      // while other fellows were taking the queue apart. In parallel the volley
+      // lands in one round trip. And because every fellow sees the SAME list in
+      // the same order, the picks are shuffled so we are not all fighting over
+      // its head.
+      //
+      // Every win is a genuine claim, so the volley is sized by how many we are
+      // actually allowed to take: free concurrent slots, remaining daily
+      // headroom, and candidates we do not already hold.
+      const room = Math.max(
+        0,
+        Math.min(ac.maxConcurrentClaimed - before.held, ac.maxClaimsPerDay - today),
+      );
+      const n = Math.max(1, Math.min(targets.length, room, MAX_CLAIM_ATTEMPTS));
+      const picks = shuffled(targets).slice(0, n);
+      tried = picks.length;
+
+      const results = await Promise.all(
+        picks.map((id) =>
+          claimTask(page, id, claimerId).catch((e) => ({
+            status: 0, ok: false, serverConfirmed: false, claimedId: id,
+            claimedTaskStatus: null, link: null, error: String(e).slice(0, 160), raw: '',
+          })),
+        ),
+      );
+      wins = results.filter((r) => r.serverConfirmed && !lostTheRace(r));
+      const lost = results.filter(lostTheRace).length;
+      res = wins[0] || results.find((r) => !lostTheRace(r)) || results[0];
+      if (tried > 1) {
+        log(
+          `autoclaim: volley of ${tried} on ${project.name} — ${wins.length} won, ${lost} lost to other fellows`,
+        );
       }
-      if (tried > 1) log(`autoclaim: ${tried} attempt(s) on ${project.name} (lost ${tried - 1} race(s) to other fellows)`);
     } else {
       res = await claimNextTask(page, project.id);
     }
@@ -258,12 +283,18 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   // RECONCILE against server truth: did THIS project's held count actually rise?
+  // A volley where every single attempt lost its race cannot have changed
+  // anything, so skip the read and spend that request on the next volley.
   let afterThis = null;
-  try {
-    const c = await getClaimedCount(page, project.id);
-    afterThis = c.activeCount;
-  } catch {
-    afterThis = null;
+  if (targeted && wins.length === 0) {
+    afterThis = beforeThis;
+  } else {
+    try {
+      const c = await getClaimedCount(page, project.id);
+      afterThis = c.activeCount;
+    } catch {
+      afterThis = null;
+    }
   }
 
   const confirmable = afterThis != null && beforeThis != null;
@@ -279,9 +310,16 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   const idIsNew = res.claimedId && !beforeIds.has(res.claimedId);
   const responseSaysNew = res.serverConfirmed && idIsNew && !reworkStatus;
 
+  // A volley can win more than one task, so count how many we actually gained.
+  // The server-side delta is authoritative; the volley's own win count is the
+  // fallback for when the reconcile read failed.
+  const gained = confirmable
+    ? Math.max(0, afterThis - beforeThis)
+    : wins.length || (responseSaysNew ? 1 : 0);
+
   // A real new claim raises the fellow-wide count; take the response's word for
   // it only when it names a genuinely-new id.
-  const claimed = countRose || responseSaysNew;
+  const claimed = gained > 0 || responseSaysNew;
 
   // Re-affirmation: server confirmed, count flat, and it's a task you already
   // hold (by id, or the status says rework).
@@ -301,18 +339,22 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   if (claimed) {
-    state.claimLog = [...(state.claimLog || []), now.toISOString()].slice(-300);
+    const n = Math.max(1, gained);
+    // One ledger entry per task actually gained, so the daily cap stays honest
+    // when a single volley wins several at once.
+    state.claimLog = [...(state.claimLog || []), ...Array.from({ length: n }, () => now.toISOString())].slice(-300);
     await saveState(state);
-    const link = res.claimedId ? claimedTaskUrl(res.claimedId) : tasksPageUrl(project.id);
-    const holding = countRose ? before.held + (afterThis - beforeThis) : before.held + 1;
+    const ids = (wins.length ? wins : [res]).map((r) => r.claimedId).filter(Boolean);
+    const link = ids.length === 1 ? claimedTaskUrl(ids[0]) : tasksPageUrl(project.id);
+    const holding = before.held + n;
     await sendTelegram(
       config,
-      `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed a task.\nToday ${today + 1}/${ac.maxClaimsPerDay} · holding ${holding}/${ac.maxConcurrentClaimed}\n${link}`,
+      `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed ${n === 1 ? 'a task' : n + ' tasks'}.\nToday ${today + n}/${ac.maxClaimsPerDay} · holding ${holding}/${ac.maxConcurrentClaimed}\n${link}`,
     ).catch((e) => log('claim-ok notify failed', String(e)));
     log(
-      `autoclaim: claimed ${res.claimedId || '?'} on ${project.name} ` +
-        `via ${targeted ? 'claimTask (targeted)' : 'claimNextTask'} ` +
-        `(this project ${beforeThis} -> ${afterThis}, serverConfirmed=${res.serverConfirmed})`,
+      `autoclaim: claimed ${n} [${ids.map((i) => String(i).slice(0, 8)).join(' ')}] on ${project.name} ` +
+        `via ${targeted ? 'claimTask volley of ' + tried : 'claimNextTask'} ` +
+        `(this project ${beforeThis} -> ${afterThis})`,
     );
     return 'claimed';
   }

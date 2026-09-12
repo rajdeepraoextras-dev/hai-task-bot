@@ -385,6 +385,7 @@ async function tick(){
     ['Rate limited', (h.rateLimited ?? 0) > 0 ? '<span class="err">' + h.rateLimited + '</span>' : '0'],
     ['Errors', (h.errors ?? 0) > 0 ? '<span class="err">' + h.errors + '</span>' : '0'],
     ['Restarts', h.restarts ?? 0],
+    ['API budget', h.budget ? (h.budget.used + ' / ' + h.budget.limit + ' per min') : '—'],
     ['Uptime', upStr(d.uptimeSec)],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
 

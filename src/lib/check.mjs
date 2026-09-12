@@ -18,6 +18,11 @@ const HELD_NAG_COOLDOWN_MS = 12 * 60 * 60 * 1000; // mention an already-held tas
 // Refresh the held-task snapshot at least this often even on an idle cycle, so
 // the dashboard can always show what you are holding and what needs a fix.
 const HELD_REFRESH_MS = 60 * 1000;
+// ...but while tasks are on the board the loop runs many times a minute, and the
+// request budget is the scarce resource. Re-reading the held list on EVERY hot
+// cycle spends a third of the budget on bookkeeping instead of on claims, so
+// reuse a recent snapshot; the post-claim reconcile still keeps us honest.
+const HELD_HOT_REFRESH_MS = 15 * 1000;
 const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
 
 const notify = (config, text) =>
@@ -66,8 +71,9 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   // comes from maybeAutoClaim below (it matches on the claim response's own id).
   let heldIds = null;
   let heldCount = null; // the raw getClaimedCount result — reused by maybeAutoClaim
-  const heldStale = Date.now() - (prev.held?.at || 0) > HELD_REFRESH_MS;
-  if (res.tasks.length > 0 || heldStale) {
+  const heldAge = Date.now() - (prev.held?.at || 0);
+  const heldStale = heldAge > (res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : HELD_REFRESH_MS);
+  if (heldStale) {
     try {
       heldCount = await getClaimedCount(page, project.id);
       if (heldCount.activeCount != null) heldIds = new Set(heldCount.activeIds || []);
@@ -75,6 +81,19 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       heldIds = null;
       heldCount = null;
     }
+  }
+  if (!heldCount && prev.held && res.tasks.length > 0) {
+    // Reusing the last snapshot: good enough to pick targets and check the cap,
+    // and the reconcile after the claim is what actually confirms the outcome.
+    heldCount = {
+      status: 200,
+      activeCount: prev.held.count,
+      activeIds: prev.held.ids || [],
+      reworkIds: prev.held.reworkIds || [],
+      tasks: prev.held.tasks || [],
+      cached: true,
+    };
+    heldIds = new Set(heldCount.activeIds);
   }
   const heldUnknown = res.tasks.length > 0 && heldIds === null;
 
@@ -95,6 +114,22 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       claimableTaskIds: res.tasks.map(taskKey),
       preHeld: heldCount ? { [project.id]: heldCount } : undefined,
     });
+  }
+
+  // "Hot": tasks are on the board and nothing structural is stopping us, so the
+  // watch loop should come straight back instead of sleeping a full interval.
+  // Blocked verdicts (at the cap, out of daily headroom, not the lock holder)
+  // are NOT hot: spinning on those just burns the request budget.
+  if (
+    res.tasks.length > 0 &&
+    claimResult !== undefined &&
+    !/^blocked:/.test(claimResult) &&
+    claimResult !== 'needs-fix' &&
+    claimResult !== 'already-held' &&
+    claimResult !== 'disabled' &&
+    claimResult !== 'not-configured'
+  ) {
+    summary.hot = true;
   }
 
   const isAlreadyHeld = claimResult === 'already-held' || claimResult === 'needs-fix';
@@ -191,7 +226,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
             count: heldCount.activeCount,
             ids: heldCount.activeIds || [],
             reworkIds: heldCount.reworkIds || [],
-            at: nowMs,
+            at: heldCount.cached ? prev.held.at : nowMs,
             // The portal never tells us when WE claimed a task, so time it from
             // the first poll that saw it held. Carried across polls; a task that
             // predates this tracking falls back to its updatedAt.

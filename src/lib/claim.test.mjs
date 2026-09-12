@@ -8,6 +8,7 @@ import { readFile, rm, mkdir } from 'node:fs/promises';
 
 // Isolate the test's state file from the real bot data BEFORE importing modules
 // that resolve STATE_PATH at load time.
+process.env.HAI_BOT_REQ_LIMIT = '0'; // never throttle the fake page
 process.env.HAI_BOT_DATA_DIR = path.join(os.tmpdir(), 'hai-bot-test-' + process.pid);
 
 // Swallow the Telegram HTTP calls the bot makes on notify (all wrapped in .catch

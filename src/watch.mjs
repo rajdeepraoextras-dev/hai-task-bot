@@ -9,6 +9,9 @@ import { log } from './lib/log.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Gap between polls while tasks are actually on the board.
+const HOT_GAP_MS = 1200;
+
 const run = async () => {
   const config = await loadConfig();
   const context = await launchContext({ headless: config.headless, channel: config.browserChannel });
@@ -64,6 +67,7 @@ const run = async () => {
   let consecutiveFailures = 0;
   let stuckAlerted = false;
   let extraWaitMs = 0; // one-off backoff (rate limit, or at the concurrent cap)
+  let hot = false; // tasks are on the board and claimable -> poll aggressively
 
   while (!stopping) {
     const started = Date.now();
@@ -71,6 +75,7 @@ const run = async () => {
     try {
       if (lock.ok) await refreshClaimLock();
       const summary = await runCheck(page, config, lock.ok);
+      hot = !!summary.hot;
       await log('poll', summary);
       await maybeHeartbeat(config);
       if (consecutiveFailures > 0) await log(`recovered after ${consecutiveFailures} failed cycle(s)`);
@@ -94,6 +99,7 @@ const run = async () => {
       // A shutdown signal tearing the context down mid-poll rejects the same
       // way a crash does — don't misreport it.
       if (stopping) break;
+      hot = false; // a broken cycle proves nothing about the board
       consecutiveFailures += 1;
       await log(`poll error (#${consecutiveFailures})`, String(e?.stack || e));
       if (String(e).includes('Target closed') || String(e).includes('has been closed')) {
@@ -116,8 +122,14 @@ const run = async () => {
         ).catch(() => {});
       }
     }
+    // Cadence. Tasks get taken within seconds of appearing, so while the board
+    // is hot we come straight back rather than sleeping a full interval; the
+    // request budget in hai.mjs is what actually keeps us under the portal's
+    // rate limit. Idle cycles keep the configured interval.
     const elapsed = Date.now() - started;
-    await sleep(Math.max(5000, config.pollIntervalSeconds * 1000 - elapsed) + extraWaitMs);
+    const target = hot ? HOT_GAP_MS : config.pollIntervalSeconds * 1000;
+    const floor = hot ? 250 : 5000;
+    await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
   }
 };
 

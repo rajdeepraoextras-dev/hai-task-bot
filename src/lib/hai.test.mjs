@@ -1,3 +1,4 @@
+process.env.HAI_BOT_REQ_LIMIT = '0'; // never throttle the fake page
 // Parsing tests for hai.mjs. The page.evaluate callbacks run here in Node with
 // a stubbed global fetch, so the REAL extraction code is exercised against
 // realistic tRPC payloads (the fake pages in the other suites hand-build the
