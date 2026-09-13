@@ -65,6 +65,7 @@ practical. It only re-navigates when the auth check actually fails.
 | `src/lib/pause.mjs` | the dashboard's on/off switch for claiming |
 | `src/lib/tunnel.mjs` | Cloudflare quick tunnel supervisor |
 | `src/probe.mjs` | read-only mapper of the tRPC procedure surface |
+| `src/recover-state.mjs` | rebuild the claim ledger from the logs after corruption |
 | `data/` | state, logs, browser profile, lock. Gitignored, never committed. |
 
 ---
@@ -386,6 +387,23 @@ schtasks /Run /TN "HAI Task Bot"
 ---
 
 ## Incident history
+
+**2026-09-13 — the ledger became a run of zeros, and claiming stopped.**
+`state.json` and `state.json.bak` were both found to be 8865 bytes of NUL, and
+`bot.log` carried 407 NULs from the same moment: the signature of an unclean
+shutdown committing a rename while the data was still in cache. `loadState`
+refused to read that as "zero claims so far" and stood the claim path down,
+which was the right call, but there was no way back, so the bot quietly claimed
+nothing for about nine hours.
+
+Three fixes. `saveState` now **fsyncs the temp file before renaming**, which is
+what makes the rename genuinely atomic against power loss. `loadState`
+distinguishes *blank* corruption (all NUL or empty — no ledger in there to
+protect, so reset and say so) from *partial* corruption (truncated JSON that
+might hold real history, so still fail closed). And `npm run recover-state`
+rebuilds the ledger by replaying the claim lines out of `bot.log`.
+
+
 
 **2026-09-10 — 50 tasks available, 1 claimed.** Two independent bugs.
 
