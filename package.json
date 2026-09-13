@@ -13,7 +13,8 @@
     "probe": "node src/probe.mjs data/api-surface.json",
     "telegram-setup": "node src/telegram-setup.mjs",
     "test": "node --test \"src/**/*.test.mjs\"",
-    "recover-state": "node src/recover-state.mjs"
+    "recover-state": "node src/recover-state.mjs",
+    "seed-drops": "node src/seed-drops.mjs"
   },
   "dependencies": {
     "playwright": "^1.49.1"

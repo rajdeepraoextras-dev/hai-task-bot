@@ -167,6 +167,11 @@ footer{margin-top:20px;font-size:11.5px;color:var(--faint);font-family:var(--mon
   </div>
 
   <div class="card">
+    <h2>Drop schedule</h2>
+    <dl id="sched" class="kv"></dl>
+  </section>
+
+  <section class="card">
     <h2>Health &middot; last hour</h2>
     <dl id="health"></dl>
   </div>
@@ -398,6 +403,19 @@ async function tick(){
     ['Active hours', hrs],
     ['Watching', (d.config.projects||[]).map(p=>esc(p.name)).join(', ') || '—'],
     ['Claimer lock', d.lock ? ('pid ' + d.lock.pid + ' &middot; ' + agoStr(d.lock.ageSec)) : 'none'],
+  ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
+
+  // drop schedule — the grid the bot aims its request budget at
+  const sc = d.schedule || {};
+  $('sched').innerHTML = [
+    ['Status', sc.locked
+      ? '<span class="ok">locked</span>'
+      : '<span class="warn">learning</span> (uniform polling)'],
+    ['Period', sc.periodMin != null ? 'every ' + sc.periodMin + ' min' : '&mdash;'],
+    ['Drop at', sc.phaseSec != null ? '+' + sc.phaseSec + 's past the boundary' : '&mdash;'],
+    ['Jitter', sc.spreadSec != null ? '&plusmn;' + sc.spreadSec + 's' : '&mdash;'],
+    ['Next drop', sc.nextDropInSec != null ? 'in ' + sc.nextDropInSec + 's' : '&mdash;'],
+    ['Arrivals seen', (sc.samples ?? 0) + (sc.inliers != null ? ' (' + sc.inliers + ' on-grid)' : '')],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
 
   // health

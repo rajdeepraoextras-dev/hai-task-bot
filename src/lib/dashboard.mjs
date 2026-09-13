@@ -7,6 +7,7 @@ import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
+import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 import { getCiFor, refreshCi } from './github.mjs';
 import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 
@@ -142,6 +143,22 @@ export async function buildStatus(config) {
       recent: claimLog.slice(-25).reverse(),
       last: claimLog[claimLog.length - 1] || null,
     };
+    // Inferred drop grid — what the watch loop aims its request budget at.
+    const sched = inferSchedule(Array.isArray(state.dropLog) ? state.dropLog : []);
+    const nextAt = nextDropAt(sched, now);
+    out.schedule = {
+      locked: !!sched.locked,
+      summary: describeSchedule(sched, now),
+      periodMin: sched.locked ? Math.round(sched.periodMs / 60000) : null,
+      phaseSec: sched.locked ? Math.round(sched.phaseMs / 100) / 10 : null,
+      spreadSec: sched.locked ? Math.round(sched.spreadMs / 100) / 10 : null,
+      samples: sched.samples || 0,
+      inliers: sched.inliers ?? null,
+      nextDropAt: nextAt,
+      nextDropInSec: nextAt ? Math.round((nextAt - now) / 1000) : null,
+      observed: (Array.isArray(state.dropLog) ? state.dropLog : []).slice(-24),
+    };
+
     out.lastClaimAttemptAt = state.lastClaimAttemptAt || 0;
     out.lastHeartbeatAt = state.lastHeartbeatAt || 0;
     out.sessionExpiredAlert = (state.lastSessionAlertAt || 0) > 0;

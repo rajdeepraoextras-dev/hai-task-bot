@@ -6,11 +6,16 @@ import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
+import { pollGapMs, describeSchedule } from './lib/schedule.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Gap between polls while tasks are actually on the board.
 const HOT_GAP_MS = 1200;
+// Gap between predicted drops once the grid is locked. Deliberately slower than
+// the uniform interval: those minutes are reliably empty, and the requests saved
+// are what pay for the sub-second burst at the next drop.
+const LOCKED_IDLE_GAP_MS = 10_000;
 
 const run = async () => {
   const config = await loadConfig();
@@ -68,6 +73,8 @@ const run = async () => {
   let stuckAlerted = false;
   let extraWaitMs = 0; // one-off backoff (rate limit, or at the concurrent cap)
   let hot = false; // tasks are on the board and claimable -> poll aggressively
+  let schedule = { locked: false }; // inferred drop grid, refreshed every cycle
+  let lastScheduleNote = '';
 
   while (!stopping) {
     const started = Date.now();
@@ -76,6 +83,15 @@ const run = async () => {
       if (lock.ok) await refreshClaimLock();
       const summary = await runCheck(page, config, lock.ok);
       hot = !!summary.hot;
+      if (summary.schedule) {
+        schedule = summary.schedule;
+        // Log only on change: this is once-a-lock information, not per-poll.
+        const note = describeSchedule(schedule).replace(/, next in .*/, '');
+        if (note !== lastScheduleNote) {
+          lastScheduleNote = note;
+          await log(`drop schedule: ${note}`);
+        }
+      }
       await log('poll', summary);
       await maybeHeartbeat(config);
       if (consecutiveFailures > 0) await log(`recovered after ${consecutiveFailures} failed cycle(s)`);
@@ -127,12 +143,19 @@ const run = async () => {
     // request budget in hai.mjs is what actually keeps us under the portal's
     // rate limit. Idle cycles keep the configured interval.
     const elapsed = Date.now() - started;
-    // The old 5s idle floor silently capped the poll rate no matter what the
-    // config said, and detection latency is what loses races: a task that
-    // appears just after a poll is already being fought over by the time we
-    // look again. The request budget in hai.mjs is the real safety net now.
-    const target = hot ? HOT_GAP_MS : config.pollIntervalSeconds * 1000;
-    const floor = hot ? 250 : 800;
+    // Cadence, in priority order:
+    //   hot      - tasks are on the board right now, nothing beats looking again
+    //   armed    - a drop is predicted imminently, so spend the budget here
+    //   idle     - uniform fallback, and the only mode before the grid is known
+    //
+    // Uniform polling cannot beat ~1.2s resolution without exceeding the
+    // portal's rate limit, because it spends the budget evenly across ten
+    // minutes in which nine and a half are empty. Aiming the same budget at the
+    // predicted instant buys sub-second resolution where races are decided.
+    const uniform = config.pollIntervalSeconds * 1000;
+    const plan = pollGapMs(schedule, Date.now(), { idleGapMs: uniform, lockedIdleGapMs: LOCKED_IDLE_GAP_MS });
+    const target = hot ? HOT_GAP_MS : plan.gapMs;
+    const floor = hot ? 250 : Math.min(plan.gapMs, 800);
     await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
   }
 };

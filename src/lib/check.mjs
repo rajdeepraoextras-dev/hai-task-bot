@@ -1,6 +1,7 @@
 import { loadState, saveState } from './state.mjs';
 import { sendTelegram, escapeHtml } from './telegram.mjs';
 import { log } from './log.mjs';
+import { recordDrop, inferSchedule } from './schedule.mjs';
 import {
   openPortal,
   checkAuth,
@@ -212,6 +213,10 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     if (!avail.windowStart) {
       avail.windowStart = nowMs;
       avail.peak = 0;
+      // A window opening is a batch landing. This is the only moment worth
+      // recording for schedule inference: every later poll in the same window
+      // sees the same batch and would drag the phase estimate late.
+      state.dropLog = recordDrop(state.dropLog, nowMs);
     }
     avail.peak = Math.max(avail.peak || 0, res.tasks.length);
     avail.lastAvailableAt = nowMs;
@@ -329,6 +334,9 @@ export async function runCheck(page, config, locked = false) {
     }
 
     state.lastSessionAlertAt = 0; // healthy session resets the cooldown
+    // Hand the inferred drop schedule back so the watch loop can aim its
+    // request budget at the next one instead of spreading it uniformly.
+    summary.schedule = inferSchedule(state.dropLog || []);
     return summary;
   } finally {
     // Always flush partial progress (unless the ledger was unreadable).
