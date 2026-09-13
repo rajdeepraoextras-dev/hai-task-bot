@@ -28,6 +28,7 @@ const LINE = /^\[([0-9T:.Z-]+)\]\s+poll\s+(\{.*)$/;
 export function extractDrops(logText) {
   const drops = [];
   let wasEmpty = true;
+  let lastEmptyAt = 0;
   for (const line of logText.split(/\r?\n/)) {
     const m = LINE.exec(line);
     if (!m) continue;
@@ -47,7 +48,11 @@ export function extractDrops(logText) {
       (n, p) => n + (p && typeof p === 'object' && Number.isFinite(p.tasks) ? p.tasks : 0),
       0,
     );
-    if (total > 0 && wasEmpty) drops.push(at);
+    // Midpoint of the bracketing polls, not the detection instant: this
+    // history was gathered at 10s polling, so detection times run about 5s
+    // late and a phase fitted to them aims the burst past the drop.
+    if (total > 0 && wasEmpty) drops.push(lastEmptyAt ? (lastEmptyAt + at) / 2 : at);
+    if (total === 0) lastEmptyAt = at;
     wasEmpty = total === 0;
   }
   return drops;

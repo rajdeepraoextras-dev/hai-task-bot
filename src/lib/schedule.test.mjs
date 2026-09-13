@@ -261,3 +261,15 @@ test('a majority of off-grid noise refuses to lock', () => {
   const s = inferSchedule([...grid, ...noise].sort((a, b) => a - b));
   assert.equal(s.locked, false);
 });
+
+test('the strike window opens before the predicted drop, not after it', () => {
+  // The 16:50 failure: the drop landed ~5s earlier than the fitted phase, the
+  // strike window opened after it, and the batch was caught only at `near`
+  // cadence and lost. A window that opens late is worth nothing, so it must
+  // cover a drop arriving several seconds early.
+  const s = { locked: true, periodMs: 600_000, phaseMs: 10_000 };
+  for (const early of [1000, 3000, 5000]) {
+    const g = pollGapMs(s, T('2026-09-13T16:50:10Z') - early);
+    assert.equal(g.tier, 'strike', `a drop ${early / 1000}s early must still be in strike`);
+  }
+});

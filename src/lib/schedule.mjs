@@ -261,16 +261,16 @@ export function pollGapMs(schedule, now, opts = {}) {
  * a burst that trips the limiter would throttle precisely when it matters, and
  * schedule.test.mjs asserts the whole period fits.
  *
- * Tail exceeds lead, which is the opposite of what the late-biased phase
- * estimate would suggest, because the evidence points the other way: polling
- * before the drop finds an empty board, while every recorded win was detected
- * ~6s *past* the boundary and the batch stayed claimable for several seconds
- * after it. The strike tier has to cover that zone.
+ * Both sides are generous relative to the ~3s fitted jitter, because a window
+ * that opens late is worthless: on 2026-09-13 at 16:50 the board went from
+ * empty to claimed inside 5s, and a strike window opening 2s after the drop
+ * caught it only at the coarser `near` cadence and lost the race by ~3s.
+ * Polling a little early costs one request against an empty board.
  */
 export const DEFAULT_TIERS = [
-  { name: 'strike', leadMs: 3_000, tailMs: 7_000, gapMs: 320 },
-  { name: 'near', leadMs: 11_000, tailMs: 13_000, gapMs: 1_600 },
-  { name: 'approach', leadMs: 24_000, tailMs: 24_000, gapMs: 4_500 },
+  { name: 'strike', leadMs: 6_000, tailMs: 8_000, gapMs: 400 },
+  { name: 'near', leadMs: 14_000, tailMs: 15_000, gapMs: 1_800 },
+  { name: 'approach', leadMs: 26_000, tailMs: 26_000, gapMs: 5_000 },
 ];
 
 /** Human-readable one-liner for logs and the dashboard. */

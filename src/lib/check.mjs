@@ -209,14 +209,25 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   const nowMs = Date.now();
   const avail = { ...(prev.availability || { lastAvailableAt: 0, windowStart: 0, peak: 0, windows: [] }) };
   avail.windows = Array.isArray(avail.windows) ? avail.windows : [];
+  // Remember the most recent empty observation before branching: it is the
+  // lower bound on when the next batch can have landed.
+  const lastEmptyAt = avail.lastEmptyAt || 0;
+  if (res.tasks.length === 0) avail.lastEmptyAt = nowMs;
+
   if (res.tasks.length > 0) {
     if (!avail.windowStart) {
       avail.windowStart = nowMs;
       avail.peak = 0;
-      // A window opening is a batch landing. This is the only moment worth
-      // recording for schedule inference: every later poll in the same window
-      // sees the same batch and would drag the phase estimate late.
-      state.dropLog = recordDrop(state.dropLog, nowMs);
+      // A window opening is a batch landing, but *when* it landed is not the
+      // moment we noticed: the drop happened somewhere between the last poll
+      // that saw an empty board and this one. Recording the detection instant
+      // biases the phase late by half the poll gap on average — with the 10s
+      // polling this history was gathered under, that put the estimate 5.4s
+      // late and opened the strike window after the drop had already gone.
+      // The midpoint of the bracketing polls is unbiased, and its error
+      // shrinks automatically as polling gets faster.
+      const at = lastEmptyAt ? (lastEmptyAt + nowMs) / 2 : nowMs;
+      state.dropLog = recordDrop(state.dropLog, at);
     }
     avail.peak = Math.max(avail.peak || 0, res.tasks.length);
     avail.lastAvailableAt = nowMs;
