@@ -775,3 +775,40 @@ test('volley: a total loss immediately tries MORE tasks from the same list', asy
   assert.ok(claims <= 12, 'but stay inside the per-cycle attempt budget, got ' + claims);
   assert.equal(lists, 1, 'and do it WITHOUT paying for another task listing');
 });
+
+test('armed cycles pre-warm the held snapshot against an empty board', async () => {
+  // The 17:00 loss: when a batch lands the held-snapshot TTL tightens, so a
+  // stale snapshot forces a blocking getClaimedCount between seeing the tasks
+  // and claiming them. Refreshing it early, while the board is still empty,
+  // moves that round trip off the critical path.
+  //
+  // 30s is the discriminating age: inside the 60s idle TTL, outside the 10s
+  // armed one, so only the armed cycle should re-read.
+  const { loadState, saveState } = await import('./state.mjs');
+  let heldReads = 0;
+  const base = fakePage({ claimable: 0, heldByProject: { [PID]: 1 }, heldIdsByProject: { [PID]: ['h1'] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('listClaimedTasksForFellow')) heldReads += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+
+  const ageSnapshot = async () => {
+    const st = await loadState();
+    st.projects[PID].held.at = Date.now() - 30_000;
+    await saveState(st);
+  };
+
+  await runCheck(page, config(), true, { armed: false }); // establishes a snapshot
+  await ageSnapshot();
+
+  const before = heldReads;
+  await runCheck(page, config(), true, { armed: false });
+  assert.equal(heldReads, before, 'a 30s-old snapshot is still fresh enough for an idle cycle');
+
+  await ageSnapshot();
+  await runCheck(page, config(), true, { armed: true });
+  assert.equal(heldReads, before + 1, 'an armed cycle should warm the held snapshot');
+});

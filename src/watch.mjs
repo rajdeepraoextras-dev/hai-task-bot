@@ -78,6 +78,7 @@ const run = async () => {
   let extraWaitMs = 0; // one-off backoff (rate limit, or at the concurrent cap)
   let hot = false; // tasks are on the board and claimable -> poll aggressively
   let schedule = { locked: false }; // inferred drop grid, refreshed every cycle
+  let armed = false; // a drop is predicted imminently -> keep caches warm
   let lastScheduleNote = '';
 
   while (!stopping) {
@@ -85,7 +86,7 @@ const run = async () => {
     extraWaitMs = 0;
     try {
       if (lock.ok) await refreshClaimLock();
-      const summary = await runCheck(page, config, lock.ok);
+      const summary = await runCheck(page, config, lock.ok, { armed });
       hot = !!summary.hot;
       if (summary.schedule) {
         schedule = summary.schedule;
@@ -158,6 +159,7 @@ const run = async () => {
     // predicted instant buys sub-second resolution where races are decided.
     const uniform = config.pollIntervalSeconds * 1000;
     const plan = pollGapMs(schedule, Date.now(), { idleGapMs: uniform, lockedIdleGapMs: LOCKED_IDLE_GAP_MS });
+    armed = !!plan.armed;
     const target = hot ? HOT_GAP_MS : plan.gapMs;
     // `target` is the gap between poll *starts*, so the time the poll itself
     // took is meant to count toward it. The idle floor must not be applied

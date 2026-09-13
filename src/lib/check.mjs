@@ -24,6 +24,20 @@ const HELD_REFRESH_MS = 60 * 1000;
 // cycle spends a third of the budget on bookkeeping instead of on claims, so
 // reuse a recent snapshot; the post-claim reconcile still keeps us honest.
 const HELD_HOT_REFRESH_MS = 15 * 1000;
+/**
+ * How stale the held-task snapshot may get while a drop is predicted imminent.
+ *
+ * When a batch lands, the snapshot threshold tightens to HELD_HOT_REFRESH_MS,
+ * and a stale snapshot means a blocking getClaimedCount round trip sitting
+ * directly between seeing the tasks and claiming them. At 17:00 on 2026-09-13
+ * that put 2.3s between the last empty poll and the claim reaching the server,
+ * which lost the race even though detection was under a second.
+ *
+ * Refreshing it against an empty board during the armed window moves that
+ * round trip off the critical path entirely: by the time the batch arrives the
+ * snapshot is already fresh enough that no fetch is needed.
+ */
+const HELD_ARMED_REFRESH_MS = 10 * 1000;
 const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
 // checkAuth costs a profile.getSelf request, and it ran on EVERY cycle, which
 // doubled the cost of an idle poll and capped how fast we could poll. A session
@@ -60,7 +74,7 @@ function claimAlreadyMessaged(r) {
   return r === 'claimed' || r === 'dry-run' || /^(blocked:|no-claim:|uncertain:)/.test(r || '');
 }
 
-async function checkProject(page, config, project, state, allProjectIds, locked, summary) {
+async function checkProject(page, config, project, state, allProjectIds, locked, summary, armed = false) {
   const res = await getClaimableTasks(page, project.id);
   const prev = state.projects[project.id] || { keys: [], count: 0 };
   const prevKeys = new Set(prev.keys || []);
@@ -87,7 +101,9 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   let heldIds = null;
   let heldCount = null; // the raw getClaimedCount result — reused by maybeAutoClaim
   const heldAge = Date.now() - (prev.held?.at || 0);
-  const heldStale = heldAge > (res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : HELD_REFRESH_MS);
+  const heldTtl =
+    res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : armed ? HELD_ARMED_REFRESH_MS : HELD_REFRESH_MS;
+  const heldStale = heldAge > heldTtl;
   if (heldStale) {
     try {
       heldCount = await getClaimedCount(page, project.id);
@@ -293,7 +309,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
  * claim lock (only the holder may auto-claim). Returns a short status object
  * for logging.
  */
-export async function runCheck(page, config, locked = false) {
+export async function runCheck(page, config, locked = false, { armed = false } = {}) {
   const state = await loadState();
   const summary = { authenticated: true, projects: {} };
   const allProjectIds = config.projects.map((p) => p.id);
@@ -337,7 +353,7 @@ export async function runCheck(page, config, locked = false) {
 
     for (const project of config.projects) {
       try {
-        await checkProject(page, config, project, state, allProjectIds, locked, summary);
+        await checkProject(page, config, project, state, allProjectIds, locked, summary, armed);
       } catch (e) {
         summary.projects[project.name] = { error: String(e).slice(0, 140) };
         log(`project ${project.name} failed`, String(e?.stack || e));
