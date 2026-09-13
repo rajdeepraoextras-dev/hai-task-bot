@@ -16,6 +16,10 @@ const HOT_GAP_MS = 1200;
 // the uniform interval: those minutes are reliably empty, and the requests saved
 // are what pay for the sub-second burst at the next drop.
 const LOCKED_IDLE_GAP_MS = 10_000;
+// Minimum sleep while armed. Low enough that the poll's own round trip counts
+// toward the target gap instead of being added to it, but never zero — a busy
+// loop would burn the request budget in seconds.
+const ARMED_FLOOR_MS = 90;
 
 const run = async () => {
   const config = await loadConfig();
@@ -155,7 +159,12 @@ const run = async () => {
     const uniform = config.pollIntervalSeconds * 1000;
     const plan = pollGapMs(schedule, Date.now(), { idleGapMs: uniform, lockedIdleGapMs: LOCKED_IDLE_GAP_MS });
     const target = hot ? HOT_GAP_MS : plan.gapMs;
-    const floor = hot ? 250 : Math.min(plan.gapMs, 800);
+    // `target` is the gap between poll *starts*, so the time the poll itself
+    // took is meant to count toward it. The idle floor must not be applied
+    // while armed: a ~380ms round trip plus a 320ms floor yields a 700ms
+    // cycle, more than double the configured strike cadence. Armed floors are
+    // small enough to let the request time be absorbed rather than added.
+    const floor = hot ? 250 : plan.armed ? ARMED_FLOOR_MS : Math.min(plan.gapMs, 800);
     await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
   }
 };
