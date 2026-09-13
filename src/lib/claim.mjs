@@ -17,6 +17,10 @@ const BLOCKED_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 // How many different tasks to try in a single poll cycle before giving up and
 // waiting for the next one. Each try is one request; the portal allows ~60/min.
 const MAX_CLAIM_ATTEMPTS = 6;
+// Losing a whole volley means those particular tasks are gone, but the list we
+// already fetched usually holds more. Trying the next batch costs only claim
+// requests -- no second list call -- so it is the cheapest extra shot available.
+const MAX_ATTEMPTS_PER_CYCLE = 12;
 
 /** Another fellow claimed this task between our poll and our claim. Try the next one. */
 function lostTheRace(res) {
@@ -255,25 +259,37 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         0,
         Math.min(ac.maxConcurrentClaimed - before.held, ac.maxClaimsPerDay - today),
       );
-      const n = Math.max(1, Math.min(targets.length, room, MAX_CLAIM_ATTEMPTS));
-      const picks = shuffled(targets).slice(0, n);
-      tried = picks.length;
+      const width = Math.max(1, Math.min(room, MAX_CLAIM_ATTEMPTS));
+      const pool = shuffled(targets);
+      const all = [];
+      let volleys = 0;
 
-      const results = await Promise.all(
-        picks.map((id) =>
-          claimTask(page, id, claimerId).catch((e) => ({
-            status: 0, ok: false, serverConfirmed: false, claimedId: id,
-            claimedTaskStatus: null, link: null, error: String(e).slice(0, 160), raw: '',
-          })),
-        ),
-      );
-      wins = results.filter((r) => r.serverConfirmed && !lostTheRace(r));
-      lostCount = results.filter(lostTheRace).length;
-      errCount = results.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
-      res = wins[0] || results.find((r) => !lostTheRace(r)) || results[0];
+      // Keep firing volleys at fresh candidates until something sticks, the
+      // list is exhausted, or the per-cycle attempt budget runs out.
+      while (pool.length > tried && tried < MAX_ATTEMPTS_PER_CYCLE) {
+        const picks = pool.slice(tried, tried + Math.min(width, MAX_ATTEMPTS_PER_CYCLE - tried));
+        if (!picks.length) break;
+        tried += picks.length;
+        volleys += 1;
+        const results = await Promise.all(
+          picks.map((id) =>
+            claimTask(page, id, claimerId).catch((e) => ({
+              status: 0, ok: false, serverConfirmed: false, claimedId: id,
+              claimedTaskStatus: null, link: null, error: String(e).slice(0, 160), raw: '',
+            })),
+          ),
+        );
+        all.push(...results);
+        if (results.some((r) => r.serverConfirmed && !lostTheRace(r))) break; // won one, stop
+      }
+
+      wins = all.filter((r) => r.serverConfirmed && !lostTheRace(r));
+      lostCount = all.filter(lostTheRace).length;
+      errCount = all.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
+      res = wins[0] || all.find((r) => !lostTheRace(r)) || all[0];
       if (tried > 1) {
         log(
-          `autoclaim: volley of ${tried} on ${project.name} — ${wins.length} won, ` +
+          `autoclaim: ${volleys} volley(s), ${tried} attempt(s) on ${project.name} — ${wins.length} won, ` +
             `${lostCount} lost to other fellows${errCount ? `, ${errCount} server error(s)` : ''}`,
         );
       }

@@ -11,8 +11,14 @@ const { loadState, saveState } = await import('./state.mjs');
 const dir = path.dirname(STATE_PATH);
 
 test.beforeEach(async () => {
-  await rm(dir, { recursive: true, force: true });
+  // Remove the state FILES rather than the whole directory. Tearing the
+  // directory down and recreating it before every test raced with Windows
+  // (an occasional write landed before the new dir was really there), which
+  // showed up as a flaky "empty state file" failure roughly one run in three.
   await mkdir(dir, { recursive: true });
+  await Promise.all(
+    [STATE_PATH, STATE_PATH + '.bak', STATE_PATH + '.tmp'].map((f) => rm(f, { force: true })),
+  );
 });
 test.after(async () => rm(dir, { recursive: true, force: true }));
 

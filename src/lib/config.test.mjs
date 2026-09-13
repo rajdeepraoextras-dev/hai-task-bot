@@ -76,9 +76,13 @@ test('activeHours: null means always active', async () => {
   assert.equal((await loadConfig()).autoClaim.activeHours, null);
 });
 
-test('pollIntervalSeconds is clamped to [3, 3600], bad values -> 90', async () => {
+test('pollIntervalSeconds is clamped to [1, 3600], bad values -> 90', async () => {
+  // 1s is now allowed: detection latency is what loses claim races, and the
+  // request budget in hai.mjs is what keeps the poll rate safe, not this clamp.
   await write({ pollIntervalSeconds: 1 });
-  assert.equal((await loadConfig()).pollIntervalSeconds, 3);
+  assert.equal((await loadConfig()).pollIntervalSeconds, 1);
+  await write({ pollIntervalSeconds: 0 });
+  assert.equal((await loadConfig()).pollIntervalSeconds, 1, 'still floored at 1s');
   await write({ pollIntervalSeconds: 99999 });
   assert.equal((await loadConfig()).pollIntervalSeconds, 3600);
   await write({ pollIntervalSeconds: 'abc' });

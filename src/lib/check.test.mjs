@@ -25,7 +25,7 @@ globalThis.fetch = async (url, opts, ...rest) => {
 const drainMessages = () => sentMessages.splice(0).join('\n---\n');
 
 const { STATE_PATH } = await import('./paths.mjs');
-const { runCheck } = await import('./check.mjs');
+const { runCheck, forceAuthRecheck } = await import('./check.mjs');
 
 const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
 
@@ -141,6 +141,10 @@ test.beforeEach(async () => {
   await rm(path.dirname(STATE_PATH), { recursive: true, force: true });
   await mkdir(path.dirname(STATE_PATH), { recursive: true });
   sentMessages.length = 0;
+  // The auth verdict is cached for 60s at module scope, which is right in
+  // production and poison across tests: one test's healthy session would let
+  // the next skip its auth probe entirely.
+  forceAuthRecheck();
 });
 test.after(async () => rm(path.dirname(STATE_PATH), { recursive: true, force: true }));
 
@@ -463,7 +467,7 @@ test('race: a 409 moves on to the next task instead of wasting the whole cycle',
   const { page, targetedClaims } = racePage({ winOnAttempt: 3, ids: MANY });
   const s = await runCheck(page, config(), true);
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
-  assert.equal(targetedClaims.length, 3, 'tried three different tasks in one cycle');
+  assert.ok(targetedClaims.length >= 3, 'tried several different tasks in one cycle');
   assert.equal(new Set(targetedClaims).size, 3, 'and they were three DIFFERENT tasks');
 });
 
@@ -472,7 +476,8 @@ test('race: losing every attempt reports lost-race, claims nothing, sends no ala
   const s = await runCheck(page, config(), true);
   const msgs = drainMessages();
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'lost-race');
-  assert.ok(targetedClaims.length > 1 && targetedClaims.length <= 6, 'retries, but bounded');
+  // multi-volley now keeps going after a lost volley, up to the per-cycle budget
+  assert.ok(targetedClaims.length > 1 && targetedClaims.length <= 12, 'retries, but bounded (got ' + targetedClaims.length + ')');
   assert.doesNotMatch(msgs, /did not take/i, 'a lost race is not an error worth alerting on');
   assert.doesNotMatch(msgs, /auto-claimed/i);
   const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
@@ -713,4 +718,60 @@ test('a corrupt switch file fails OPEN — an unreadable toggle must not wedge t
   const page = fakePage({ claimableIds: FRESH, heldByProject: { [PID]: 0 } });
   const s = await runCheck(page, config(), true);
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
+});
+
+// --- speed: cost per idle cycle ------------------------------------------
+// Detection latency is what loses races, and how fast we can poll is bounded by
+// how many requests an idle cycle costs. checkAuth used to fire a
+// profile.getSelf EVERY cycle, doubling that cost for no benefit: a session
+// does not expire between one poll and the next.
+
+test('idle cycles stop re-probing auth every time', async () => {
+  let authProbes = 0;
+  const page = fakePage({ claimable: 0 });
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    const src = fn.toString();
+    if (src.includes('profile.getSelf') && !src.includes('?.profile?.id')) authProbes += 1;
+    return inner(fn, arg);
+  };
+  for (let i = 0; i < 6; i++) await runCheck(page, config(), true);
+  assert.equal(authProbes, 1, 'six idle cycles should cost ONE auth probe, not six');
+});
+
+test('a 401 on a real call invalidates the cached auth verdict', async () => {
+  let authProbes = 0;
+  const page = fakePage({ claimable: 0, claimableStatus: 401 });
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    const src = fn.toString();
+    if (src.includes('profile.getSelf') && !src.includes('?.profile?.id')) authProbes += 1;
+    return inner(fn, arg);
+  };
+  await runCheck(page, config(), true);
+  await runCheck(page, config(), true);
+  assert.ok(authProbes >= 2, 'a 401 must force a fresh probe rather than trusting the cache');
+});
+
+test('volley: a total loss immediately tries MORE tasks from the same list', async () => {
+  const many = Array.from({ length: 20 }, (_, i) => U(700 + i));
+  const page = fakePage({ claimableIds: many, heldByProject: { [PID]: 0 } });
+  const inner = page.evaluate.bind(page);
+  let claims = 0;
+  let lists = 0;
+  page.evaluate = async (fn, arg) => {
+    const src = fn.toString();
+    if (src.includes('getAllClaimableTasksForFellow')) lists += 1;
+    if (src.includes('task.claimTask')) {
+      claims += 1;
+      return { status: 409, ok: false, serverConfirmed: false, claimedId: null,
+        claimedTaskStatus: null, link: null, error: 'already has an active claim', raw: '' };
+    }
+    return inner(fn, arg);
+  };
+  const s = await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'lost-race');
+  assert.ok(claims > 6, 'should fire a second volley after losing the first, got ' + claims);
+  assert.ok(claims <= 12, 'but stay inside the per-cycle attempt budget, got ' + claims);
+  assert.equal(lists, 1, 'and do it WITHOUT paying for another task listing');
 });

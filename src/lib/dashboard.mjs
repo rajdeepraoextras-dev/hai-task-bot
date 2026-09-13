@@ -43,6 +43,10 @@ const LINE_RE = /^\[([^\]]+)\]\s+([\s\S]*)$/;
 export function classify(rest) {
   if (/^poll \{/.test(rest)) return 'poll';
   if (/rate limited|429/i.test(rest)) return 'ratelimit';
+  // Losing races is normal contention, not a fault. Classify it BEFORE the
+  // error rule, because a lost-race line mentions any stray "server error(s)"
+  // it saw and would otherwise be counted as a failure on the health panel.
+  if (/^autoclaim: (lost|\d+ volley)|race\(s\)/i.test(rest)) return 'blocked';
   if (/error|failed|crash|could not|unreadable|stuck|EPERM/i.test(rest)) return 'error';
   if (/^autoclaim: claimed|auto-claimed/i.test(rest)) return 'claim';
   if (/already-held|re-affirmed|needs attention|flagged for rework/i.test(rest)) return 'held';

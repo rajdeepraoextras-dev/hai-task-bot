@@ -37,9 +37,9 @@ export async function loadConfig() {
   }
 
   const rawPoll = Number(cfg.pollIntervalSeconds);
-  const pollIntervalSeconds = Number.isFinite(rawPoll) ? Math.min(3600, Math.max(3, rawPoll)) : 90;
+  const pollIntervalSeconds = Number.isFinite(rawPoll) ? Math.min(3600, Math.max(1, rawPoll)) : 90;
   if (Number.isFinite(rawPoll) && rawPoll !== pollIntervalSeconds) {
-    console.warn(`[config] pollIntervalSeconds ${rawPoll} clamped to ${pollIntervalSeconds} (allowed 3-3600; the watch loop also floors the effective gap at ~5s)`);
+    console.warn(`[config] pollIntervalSeconds ${rawPoll} clamped to ${pollIntervalSeconds} (allowed 1-3600; the watch loop floors the effective idle gap at 800ms)`);
   }
 
   return {

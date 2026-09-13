@@ -127,8 +127,12 @@ const run = async () => {
     // request budget in hai.mjs is what actually keeps us under the portal's
     // rate limit. Idle cycles keep the configured interval.
     const elapsed = Date.now() - started;
+    // The old 5s idle floor silently capped the poll rate no matter what the
+    // config said, and detection latency is what loses races: a task that
+    // appears just after a poll is already being fought over by the time we
+    // look again. The request budget in hai.mjs is the real safety net now.
     const target = hot ? HOT_GAP_MS : config.pollIntervalSeconds * 1000;
-    const floor = hot ? 250 : 5000;
+    const floor = hot ? 250 : 800;
     await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
   }
 };

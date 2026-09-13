@@ -24,6 +24,17 @@ const HELD_REFRESH_MS = 60 * 1000;
 // reuse a recent snapshot; the post-claim reconcile still keeps us honest.
 const HELD_HOT_REFRESH_MS = 15 * 1000;
 const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
+// checkAuth costs a profile.getSelf request, and it ran on EVERY cycle, which
+// doubled the cost of an idle poll and capped how fast we could poll. A session
+// does not expire between one poll and the next, so cache the verdict and let a
+// 401 from a real call invalidate it (see forceAuthRecheck below).
+const AUTH_TTL_MS = 60 * 1000;
+let authOkUntil = 0;
+
+/** Drop the cached auth verdict — called when a live request comes back 401. */
+export function forceAuthRecheck() {
+  authOkUntil = 0;
+}
 
 const notify = (config, text) =>
   sendTelegram(config, text).catch((e) => log('telegram send failed', String(e)));
@@ -60,6 +71,9 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       summary.rateLimitedForSec = Math.max(summary.rateLimitedForSec || 0, wait);
       log(`project ${project.name}: rate limited (429), backing off ${wait}s`);
     } else {
+      if (res.status === 401 || res.status === 403) {
+        forceAuthRecheck(); // the cached "authenticated" verdict is stale
+      }
       log(`project ${project.name}: API status ${res.status}`, res.raw || '');
     }
     return;
@@ -274,7 +288,7 @@ export async function runCheck(page, config, locked = false) {
   }
 
   try {
-    let auth = await checkAuth(page);
+    let auth = Date.now() < authOkUntil ? 'ok' : await checkAuth(page);
     if (auth !== 'ok') {
       // Covers both a genuine session expiry and the very first call on a
       // fresh page that has never been navigated anywhere yet.
@@ -299,6 +313,11 @@ export async function runCheck(page, config, locked = false) {
       }
       return summary;
     }
+
+    // Cache the verdict BEFORE the project loop, not after: a 401 inside the
+    // loop calls forceAuthRecheck(), and setting the cache afterwards would
+    // overwrite that invalidation and keep trusting a dead session.
+    authOkUntil = Date.now() + AUTH_TTL_MS;
 
     for (const project of config.projects) {
       try {
