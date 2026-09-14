@@ -17,12 +17,28 @@ function trim(now) {
   while (stamps.length && now - stamps[0] > REQ_WINDOW_MS) stamps.shift();
 }
 
-async function budget() {
+/**
+ * Slots held back from routine polling so a claim never queues behind it.
+ *
+ * At a 1s poll interval the loop asks for ~60 requests a minute against a
+ * ceiling of 52, so the limiter saturates and every caller waits its turn -
+ * including the claim fired the instant a task appears. That is the one request
+ * whose latency decides whether the task is won, so polls stop short of the
+ * ceiling and claims may use the whole of it.
+ */
+const CLAIM_RESERVE = 6;
+
+/**
+ * @param {boolean} priority true for claim mutations, which may spend the
+ *   reserve; false (default) for polling, which may not.
+ */
+async function budget(priority = false) {
   if (!(REQ_LIMIT > 0)) return;
+  const cap = priority ? REQ_LIMIT : Math.max(1, REQ_LIMIT - CLAIM_RESERVE);
   for (;;) {
     const now = Date.now();
     trim(now);
-    if (stamps.length < REQ_LIMIT) {
+    if (stamps.length < cap) {
       stamps.push(now);
       return;
     }
@@ -33,7 +49,12 @@ async function budget() {
 /** How much of the per-minute budget is spoken for, for the dashboard. */
 export function requestBudget() {
   trim(Date.now());
-  return { used: stamps.length, limit: REQ_LIMIT };
+  return {
+    used: stamps.length,
+    limit: REQ_LIMIT,
+    // What routine polling may spend. Claims may spend the full limit.
+    pollLimit: REQ_LIMIT > 0 ? Math.max(1, REQ_LIMIT - CLAIM_RESERVE) : REQ_LIMIT,
+  };
 }
 
 const PROJECTS_URL = 'https://ai.joinhandshake.com/fellow/projects';
@@ -274,7 +295,7 @@ export async function getSelfProfileId(page) {
  * Returns the same shape as claimNextTask so callers can treat them alike.
  */
 export async function claimTask(page, taskId, claimerId) {
-  await budget();
+  await budget(true); // a claim may spend the reserve
   return page.evaluate(
     async ({ base, taskId, claimerId }) => {
       let r;
@@ -330,7 +351,7 @@ export async function claimTask(page, taskId, claimerId) {
  * note on claimTask for why "next" is a trap once you have rework outstanding.
  */
 export async function claimNextTask(page, projectId) {
-  await budget();
+  await budget(true); // a claim may spend the reserve
   return page.evaluate(
     async ({ base, projectId }) => {
       const r = await fetch(`${base}/task.claimNextTask?batch=1`, {

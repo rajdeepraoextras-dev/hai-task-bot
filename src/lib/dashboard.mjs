@@ -8,7 +8,20 @@ import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
-import { nextSlotFreesAt, CLAIM_WINDOW_MS } from './claim.mjs';
+// Defined here rather than imported from claim.mjs: the panel only reports the
+// allowance, and coupling it to the claimer's internals meant a change there
+// stopped the whole bot from starting.
+const CLAIM_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** When the oldest claim still inside the window ages out, freeing a slot. */
+function nextSlotFreesAt(claimLog, now = new Date()) {
+  const cutoff = now.getTime() - CLAIM_WINDOW_MS;
+  const live = (claimLog || [])
+    .map((ts) => Date.parse(ts))
+    .filter((t) => Number.isFinite(t) && t > cutoff)
+    .sort((a, b) => a - b);
+  return live.length ? live[0] + CLAIM_WINDOW_MS : null;
+}
 import { getCiFor, refreshCi } from './github.mjs';
 import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 

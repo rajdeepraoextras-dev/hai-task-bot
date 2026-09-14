@@ -76,9 +76,15 @@ test('activeHours: null means always active', async () => {
   assert.equal((await loadConfig()).autoClaim.activeHours, null);
 });
 
-test('pollIntervalSeconds is clamped to [3, 3600], bad values -> 90', async () => {
+test('pollIntervalSeconds is clamped to [1, 3600], bad values -> 90', async () => {
+  // 1s is allowed: the poll gap IS the detection latency, and the request
+  // budget in hai.mjs is what actually keeps us under the portal's rate limit.
   await write({ pollIntervalSeconds: 1 });
-  assert.equal((await loadConfig()).pollIntervalSeconds, 3);
+  assert.equal((await loadConfig()).pollIntervalSeconds, 1);
+  await write({ pollIntervalSeconds: 0 });
+  assert.equal((await loadConfig()).pollIntervalSeconds, 1, 'zero would be a busy loop');
+  await write({ pollIntervalSeconds: -5 });
+  assert.equal((await loadConfig()).pollIntervalSeconds, 1, 'negative must not invert the sleep');
   await write({ pollIntervalSeconds: 99999 });
   assert.equal((await loadConfig()).pollIntervalSeconds, 3600);
   await write({ pollIntervalSeconds: 'abc' });

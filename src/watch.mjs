@@ -6,6 +6,7 @@ import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
+import { pathToFileURL } from 'node:url';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -128,12 +129,22 @@ const run = async () => {
     // rate limit. Idle cycles keep the configured interval.
     const elapsed = Date.now() - started;
     const target = hot ? HOT_GAP_MS : config.pollIntervalSeconds * 1000;
-    const floor = hot ? 250 : 5000;
+    // 1s polling, as configured. The old 5s floor silently overrode the config
+    // no matter what it said; the request budget in hai.mjs is the real guard
+    // against the portal's rate limit, and a 1s gap costs ~30 of the 52/min it
+    // allows. A task that appears just after a poll is already being fought
+    // over by the time we look again, so the gap IS the detection latency.
+    const floor = hot ? 250 : 400;
     await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
   }
 };
 
-run().catch(async (e) => {
-  await log('watch failed', String(e?.stack || e));
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs has twice launched a second bot
+// alongside the running one.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch(async (e) => {
+    await log('watch failed', String(e?.stack || e));
+    process.exit(1);
+  });
+}
