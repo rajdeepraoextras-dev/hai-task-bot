@@ -8,7 +8,6 @@ import {
   claimedTaskUrl,
   tasksPageUrl,
 } from './hai.mjs';
-import { readPause } from './pause.mjs';
 import { sendTelegram, escapeHtml } from './telegram.mjs';
 import { log } from './log.mjs';
 
@@ -17,64 +16,6 @@ const BLOCKED_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 // How many different tasks to try in a single poll cycle before giving up and
 // waiting for the next one. Each try is one request; the portal allows ~60/min.
 const MAX_CLAIM_ATTEMPTS = 6;
-// Losing a whole volley means those particular tasks are gone, but the list we
-// already fetched usually holds more. Trying the next batch costs only claim
-// requests -- no second list call -- so it is the cheapest extra shot available.
-const MAX_ATTEMPTS_PER_CYCLE = 12;
-/**
- * How long a task that the server says belongs to someone else stays on the
- * do-not-retry list.
- *
- * The claimable listing is served from a cache that keeps offering tasks after
- * they are taken: task 39f9a77f was attempted eight times across four windows,
- * failing every time with the same "already has an active claim by profile
- * 1bb133bc". With only a handful of ids listed, re-fighting the dead ones burns
- * the entire per-cycle attempt budget on tasks that cannot be won.
- *
- * Bounded rather than permanent because a claim can be released, putting the
- * task genuinely back in play.
- */
-const DEAD_TASK_TTL_MS = 10 * 60 * 1000;
-
-/**
- * task.claimNextTask enforces its own cooldown, and says so in plain words:
- * "Please wait 52 seconds before checking for tasks again." It can be called
- * about once a minute. Firing it repeatedly inside a drop window does not just
- * waste requests - every repeat is refused, and 106 refusals were logged in one
- * day while the path was treated as freely retryable.
- *
- * The cooldown is therefore tracked and respected: one well-aimed call per
- * window beats twelve that the server throws away.
- */
-const CLAIM_NEXT_COOLDOWN_FALLBACK_MS = 60 * 1000;
-
-/** Parse the wait the portal asks for, from either shape it uses. */
-export function cooldownMsFrom(res) {
-  const explicit = Number(res?.retryAfterSeconds) || 0;
-  if (explicit > 0) return Math.min(300, explicit) * 1000;
-  const m = /wait\s+(\d+)\s+seconds?/i.exec(String(res?.error || res?.raw || ''));
-  if (m) return Math.min(300, Number(m[1])) * 1000;
-  return CLAIM_NEXT_COOLDOWN_FALLBACK_MS;
-}
-const MAX_DEAD_TASKS = 400;
-
-/** Task ids the server has told us belong to another fellow, with expiries. */
-function pruneDead(state, now) {
-  const dead = state.deadTasks && typeof state.deadTasks === 'object' ? state.deadTasks : {};
-  const live = {};
-  for (const [id, until] of Object.entries(dead)) {
-    if (Number(until) > now) live[id] = Number(until);
-  }
-  // Keep the map bounded even if the portal lists thousands over a long run.
-  const entries = Object.entries(live).sort((a, b) => b[1] - a[1]).slice(0, MAX_DEAD_TASKS);
-  state.deadTasks = Object.fromEntries(entries);
-  return state.deadTasks;
-}
-
-/** The 409 that means someone else holds it — as opposed to any other conflict. */
-function claimedByAnother(res) {
-  return res.status === 409 && /already has an active claim/i.test(String(res.error || ''));
-}
 
 /** Another fellow claimed this task between our poll and our claim. Try the next one. */
 function lostTheRace(res) {
@@ -115,34 +56,12 @@ function dateKey(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-export const CLAIM_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-/**
- * Claims inside the trailing 24 hours.
- *
- * The portal's allowance is 10 claims per ROLLING 24 hours, not per calendar
- * day. Counting by calendar day reset the bot's tally at local midnight while
- * the server's window was still full, so from midnight onward it raced flat out
- * for tasks the account could not accept: on 2026-09-14 the ledger showed
- * "today: 0" against a real usage of 10/10, every claim of the morning
- * guaranteed to fail before it was sent.
- */
-function claimsInWindow(claimLog, now) {
-  const cutoff = now.getTime() - CLAIM_WINDOW_MS;
+function claimsToday(claimLog, now) {
+  const key = dateKey(now);
   return (claimLog || []).filter((ts) => {
-    const t = Date.parse(ts);
-    return Number.isFinite(t) && t > cutoff;
+    const d = new Date(ts);
+    return !Number.isNaN(d.getTime()) && dateKey(d) === key;
   }).length;
-}
-
-/** When the oldest claim in the window ages out, freeing the next slot. */
-export function nextSlotFreesAt(claimLog, now = new Date()) {
-  const cutoff = now.getTime() - CLAIM_WINDOW_MS;
-  const live = (claimLog || [])
-    .map((ts) => Date.parse(ts))
-    .filter((t) => Number.isFinite(t) && t > cutoff)
-    .sort((a, b) => a - b);
-  return live.length ? live[0] + CLAIM_WINDOW_MS : null;
 }
 
 function notifyBlocked(config, rec, project, now, reason) {
@@ -204,12 +123,6 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   if (!ac || !ac.enabled) return 'disabled';
   if (!ac.projects.includes(project.id)) return 'not-configured';
 
-  // The dashboard's on/off switch. Checked first so a paused bot spends no
-  // requests on claiming at all. Notifications and the dashboard keep running,
-  // which is what lets you switch it back on from your phone.
-  const pause = await readPause();
-  if (pause.paused) return 'paused';
-
   const now = new Date();
   state.claims[project.id] ||= { lastBlockedNotifyAt: 0 };
   const rec = state.claims[project.id];
@@ -239,18 +152,9 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   // Per-day cap — GLOBAL claim log.
-  const today = claimsInWindow(state.claimLog, now);
+  const today = claimsToday(state.claimLog, now);
   if (today >= ac.maxClaimsPerDay) {
-    // Racing while capped cannot win, so say when it can and spend nothing.
-    const freesAt = nextSlotFreesAt(state.claimLog, now);
-    const inH = freesAt ? ((freesAt - now.getTime()) / 3600000).toFixed(1) : '?';
-    return notifyBlocked(
-      config,
-      rec,
-      project,
-      now,
-      `24h cap ${today}/${ac.maxClaimsPerDay}, next slot in ${inH}h`,
-    );
+    return notifyBlocked(config, rec, project, now, `daily cap ${today}/${ac.maxClaimsPerDay}`);
   }
 
   // Concurrent cap — server-authoritative, summed across all projects.
@@ -303,21 +207,9 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   // flagged for rework it answers every call with that task instead of reaching
   // the open queue — which is how 50 available tasks produced 310 "re-affirmed
   // existing task" responses and zero claims.
-  const dead = pruneDead(state, now.getTime());
-  const listed = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
+  const targets = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
     (id) => isTaskId(id) && !beforeIds.has(id),
   );
-  // Skip ids the server has already told us belong to someone else. The cached
-  // listing keeps offering them, and every attempt spent on one is an attempt
-  // not spent on a task that could actually be won.
-  const targets = listed.filter((id) => !dead[id]);
-  if (listed.length && !targets.length) {
-    log(
-      `autoclaim: all ${listed.length} listed task(s) on ${project.name} are known to be claimed ` +
-        `by other fellows — not spending attempts on them`,
-    );
-    return 'no-claim:all-listed-are-dead';
-  }
   let claimerId = null;
   if (targets.length) {
     try {
@@ -327,32 +219,6 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     }
   }
   const targeted = targets.length > 0 && Boolean(claimerId);
-
-  // The claimNextTask trap.
-  //
-  // Untargeted claiming means asking the server for "my next task". While any
-  // task you hold is flagged task_needs_fixing / task_fix_in_progress, it
-  // answers with THAT task every single time and never reaches the open queue:
-  // that is how 50 available tasks once produced 310 re-affirmations and one
-  // claim. Naming an id sidesteps it, so the targeted path is unaffected — but
-  // the fallback has to refuse outright, or it burns the whole drop window
-  // re-claiming something already held.
-  if (!targeted) {
-    // The server's own cooldown on this endpoint. Calling inside it is refused
-    // and achieves nothing, so spend no request at all.
-    const okAt = Number(state.claimNextOkAt) || 0;
-    if (now.getTime() < okAt) {
-      return `cooldown:${Math.ceil((okAt - now.getTime()) / 1000)}s`;
-    }
-    const rework = before.perProject[project.id]?.reworkIds || [];
-    if (rework.length) {
-      log(
-        `autoclaim: refusing untargeted claim on ${project.name} — holding ${rework.length} task(s) ` +
-          `flagged for rework, which claimNextTask would return instead of a new task`,
-      );
-      return 'no-claim:rework-would-trap';
-    }
-  }
   if (!targeted && (claimableTaskIds || []).length > 0) {
     log(
       `autoclaim: no targetable id on ${project.name} ` +
@@ -382,74 +248,25 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         0,
         Math.min(ac.maxConcurrentClaimed - before.held, ac.maxClaimsPerDay - today),
       );
-      // Width stays bounded by `room`. Firing more attempts than there are free
-      // slots would win tasks the account is not allowed to keep, and each
-      // carries a completion deadline - not a trade worth making on the
-      // unverified assumption that the portal rejects the excess.
-      const width = Math.max(1, Math.min(room, MAX_CLAIM_ATTEMPTS));
-      const pool = shuffled(targets);
-      const all = [];
-      let volleys = 0;
+      const n = Math.max(1, Math.min(targets.length, room, MAX_CLAIM_ATTEMPTS));
+      const picks = shuffled(targets).slice(0, n);
+      tried = picks.length;
 
-      // Keep firing volleys at fresh candidates until something sticks, the
-      // list is exhausted, or the per-cycle attempt budget runs out.
-      while (pool.length > tried && tried < MAX_ATTEMPTS_PER_CYCLE) {
-        const picks = pool.slice(tried, tried + Math.min(width, MAX_ATTEMPTS_PER_CYCLE - tried));
-        if (!picks.length) break;
-        tried += picks.length;
-        volleys += 1;
-        const results = await Promise.all(
-          picks.map((id) =>
-            claimTask(page, id, claimerId).catch((e) => ({
-              status: 0, ok: false, serverConfirmed: false, claimedId: id,
-              claimedTaskStatus: null, link: null, error: String(e).slice(0, 160), raw: '',
-            })),
-          ),
-        );
-        all.push(...results);
-        // Stop once we have taken everything we are allowed to keep, rather
-        // than at the first win: with several free slots and a full board,
-        // one volley can and should land more than one task.
-        const wonSoFar = all.filter((r) => r.serverConfirmed && !lostTheRace(r)).length;
-        if (wonSoFar >= Math.max(1, room)) break;
-      }
-
-      wins = all.filter((r) => r.serverConfirmed && !lostTheRace(r));
-      lostCount = all.filter(lostTheRace).length;
-      errCount = all.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
-
-      // A volley that wins nothing must say WHY in the server's own words.
-      // "already has an active claim" has been read as "another fellow took
-      // this task", but it reads equally as "you already have an active
-      // claim" — a per-fellow limit, which would make every attempt futile no
-      // matter how fast or how many tasks are on the board. Without the raw
-      // text the two are indistinguishable, and 48 available tasks producing
-      // twelve straight losses is far more consistent with the second.
-      // Remember what the server said is taken, so the next cycle aims
-      // elsewhere instead of re-fighting the same cached ids.
-      const nowMs = now.getTime();
-      for (const r of all) {
-        if (claimedByAnother(r) && isTaskId(r.claimedId)) {
-          state.deadTasks[r.claimedId] = nowMs + DEAD_TASK_TTL_MS;
-        }
-      }
-      pruneDead(state, nowMs);
-
-      if (!wins.length && all.length) {
-        const seen = new Map();
-        for (const r of all) {
-          const key = `${r.status}: ${String(r.error || '').slice(0, 160)}`;
-          seen.set(key, (seen.get(key) || 0) + 1);
-        }
-        const detail = [...seen.entries()].map(([k, n]) => `${n}x [${k}]`).join(' | ');
-        log(`autoclaim: volley won nothing on ${project.name} — ${detail}`);
-        const sample = all.find((r) => r.raw);
-        if (sample) log(`autoclaim: sample response — ${String(sample.raw).slice(0, 400)}`);
-      }
-      res = wins[0] || all.find((r) => !lostTheRace(r)) || all[0];
+      const results = await Promise.all(
+        picks.map((id) =>
+          claimTask(page, id, claimerId).catch((e) => ({
+            status: 0, ok: false, serverConfirmed: false, claimedId: id,
+            claimedTaskStatus: null, link: null, error: String(e).slice(0, 160), raw: '',
+          })),
+        ),
+      );
+      wins = results.filter((r) => r.serverConfirmed && !lostTheRace(r));
+      lostCount = results.filter(lostTheRace).length;
+      errCount = results.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
+      res = wins[0] || results.find((r) => !lostTheRace(r)) || results[0];
       if (tried > 1) {
         log(
-          `autoclaim: ${volleys} volley(s), ${tried} attempt(s) on ${project.name} — ${wins.length} won, ` +
+          `autoclaim: volley of ${tried} on ${project.name} — ${wins.length} won, ` +
             `${lostCount} lost to other fellows${errCount ? `, ${errCount} server error(s)` : ''}`,
         );
       }
@@ -572,34 +389,12 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     return 'lost-race';
   }
 
-  // A rate limit is the portal pacing us, not a fault. It carries the wait it
-  // wants; record it so the next attempt holds off instead of being refused,
-  // and never alarm on it - four of these landed in a single window.
-  if (res.status === 429) {
-    const waitMs = cooldownMsFrom(res);
-    state.claimNextOkAt = now.getTime() + waitMs;
-    await saveState(state).catch(() => {});
-    log(`autoclaim: rate limited on ${project.name}, holding off ${Math.round(waitMs / 1000)}s`);
-    return `retry:429`;
-  }
-
   // 5xx and transport failures are transient, and while the board is hot we come
   // straight back and try again within a couple of seconds. Alarming on those
   // would mean a Telegram message per retry, so log and let the next cycle run.
   if (res.status >= 500 || res.status === 0) {
     log(`autoclaim: transient failure on ${project.name} (HTTP ${res.status}), retrying next cycle`, res.raw || '');
     return `retry:${res.status}`;
-  }
-
-  // An empty queue is not a failure. claimNextTask answers with
-  // "no_task_available" when there is simply nothing to take, which is the
-  // ordinary outcome of a speculative claim fired a moment before the batch
-  // lands. Treating it as a failed claim both alarmed the user several times
-  // per drop window and, worse, read as a standing refusal that switched the
-  // strike path off for the rest of the window — so the one cycle that would
-  // have caught the drop never fired.
-  if (res.status === 200 && /no_task_available/i.test(String(res.raw || ''))) {
-    return 'empty';
   }
 
   const detail = res.error ? `, ${escapeHtml(String(res.error).slice(0, 120))}` : '';

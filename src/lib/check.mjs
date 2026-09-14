@@ -1,7 +1,6 @@
 import { loadState, saveState } from './state.mjs';
 import { sendTelegram, escapeHtml } from './telegram.mjs';
 import { log } from './log.mjs';
-import { recordDrop, inferSchedule } from './schedule.mjs';
 import {
   openPortal,
   checkAuth,
@@ -24,32 +23,7 @@ const HELD_REFRESH_MS = 60 * 1000;
 // cycle spends a third of the budget on bookkeeping instead of on claims, so
 // reuse a recent snapshot; the post-claim reconcile still keeps us honest.
 const HELD_HOT_REFRESH_MS = 15 * 1000;
-/**
- * How stale the held-task snapshot may get while a drop is predicted imminent.
- *
- * When a batch lands, the snapshot threshold tightens to HELD_HOT_REFRESH_MS,
- * and a stale snapshot means a blocking getClaimedCount round trip sitting
- * directly between seeing the tasks and claiming them. At 17:00 on 2026-09-13
- * that put 2.3s between the last empty poll and the claim reaching the server,
- * which lost the race even though detection was under a second.
- *
- * Refreshing it against an empty board during the armed window moves that
- * round trip off the critical path entirely: by the time the batch arrives the
- * snapshot is already fresh enough that no fetch is needed.
- */
-const HELD_ARMED_REFRESH_MS = 10 * 1000;
 const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
-// checkAuth costs a profile.getSelf request, and it ran on EVERY cycle, which
-// doubled the cost of an idle poll and capped how fast we could poll. A session
-// does not expire between one poll and the next, so cache the verdict and let a
-// 401 from a real call invalidate it (see forceAuthRecheck below).
-const AUTH_TTL_MS = 60 * 1000;
-let authOkUntil = 0;
-
-/** Drop the cached auth verdict — called when a live request comes back 401. */
-export function forceAuthRecheck() {
-  authOkUntil = 0;
-}
 
 const notify = (config, text) =>
   sendTelegram(config, text).catch((e) => log('telegram send failed', String(e)));
@@ -74,7 +48,7 @@ function claimAlreadyMessaged(r) {
   return r === 'claimed' || r === 'dry-run' || /^(blocked:|no-claim:|uncertain:)/.test(r || '');
 }
 
-async function checkProject(page, config, project, state, allProjectIds, locked, summary, armed = false) {
+async function checkProject(page, config, project, state, allProjectIds, locked, summary) {
   const res = await getClaimableTasks(page, project.id);
   const prev = state.projects[project.id] || { keys: [], count: 0 };
   const prevKeys = new Set(prev.keys || []);
@@ -86,9 +60,6 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       summary.rateLimitedForSec = Math.max(summary.rateLimitedForSec || 0, wait);
       log(`project ${project.name}: rate limited (429), backing off ${wait}s`);
     } else {
-      if (res.status === 401 || res.status === 403) {
-        forceAuthRecheck(); // the cached "authenticated" verdict is stale
-      }
       log(`project ${project.name}: API status ${res.status}`, res.raw || '');
     }
     return;
@@ -101,9 +72,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   let heldIds = null;
   let heldCount = null; // the raw getClaimedCount result — reused by maybeAutoClaim
   const heldAge = Date.now() - (prev.held?.at || 0);
-  const heldTtl =
-    res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : armed ? HELD_ARMED_REFRESH_MS : HELD_REFRESH_MS;
-  const heldStale = heldAge > heldTtl;
+  const heldStale = heldAge > (res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : HELD_REFRESH_MS);
   if (heldStale) {
     try {
       heldCount = await getClaimedCount(page, project.id);
@@ -158,8 +127,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     claimResult !== 'needs-fix' &&
     claimResult !== 'already-held' &&
     claimResult !== 'disabled' &&
-    claimResult !== 'not-configured' &&
-    claimResult !== 'paused'
+    claimResult !== 'not-configured'
   ) {
     summary.hot = true;
   }
@@ -225,25 +193,10 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   const nowMs = Date.now();
   const avail = { ...(prev.availability || { lastAvailableAt: 0, windowStart: 0, peak: 0, windows: [] }) };
   avail.windows = Array.isArray(avail.windows) ? avail.windows : [];
-  // Remember the most recent empty observation before branching: it is the
-  // lower bound on when the next batch can have landed.
-  const lastEmptyAt = avail.lastEmptyAt || 0;
-  if (res.tasks.length === 0) avail.lastEmptyAt = nowMs;
-
   if (res.tasks.length > 0) {
     if (!avail.windowStart) {
       avail.windowStart = nowMs;
       avail.peak = 0;
-      // A window opening is a batch landing, but *when* it landed is not the
-      // moment we noticed: the drop happened somewhere between the last poll
-      // that saw an empty board and this one. Recording the detection instant
-      // biases the phase late by half the poll gap on average — with the 10s
-      // polling this history was gathered under, that put the estimate 5.4s
-      // late and opened the strike window after the drop had already gone.
-      // The midpoint of the bracketing polls is unbiased, and its error
-      // shrinks automatically as polling gets faster.
-      const at = lastEmptyAt ? (lastEmptyAt + nowMs) / 2 : nowMs;
-      state.dropLog = recordDrop(state.dropLog, at);
     }
     avail.peak = Math.max(avail.peak || 0, res.tasks.length);
     avail.lastAvailableAt = nowMs;
@@ -309,7 +262,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
  * claim lock (only the holder may auto-claim). Returns a short status object
  * for logging.
  */
-export async function runCheck(page, config, locked = false, { armed = false } = {}) {
+export async function runCheck(page, config, locked = false) {
   const state = await loadState();
   const summary = { authenticated: true, projects: {} };
   const allProjectIds = config.projects.map((p) => p.id);
@@ -320,7 +273,7 @@ export async function runCheck(page, config, locked = false, { armed = false } =
   }
 
   try {
-    let auth = Date.now() < authOkUntil ? 'ok' : await checkAuth(page);
+    let auth = await checkAuth(page);
     if (auth !== 'ok') {
       // Covers both a genuine session expiry and the very first call on a
       // fresh page that has never been navigated anywhere yet.
@@ -346,14 +299,9 @@ export async function runCheck(page, config, locked = false, { armed = false } =
       return summary;
     }
 
-    // Cache the verdict BEFORE the project loop, not after: a 401 inside the
-    // loop calls forceAuthRecheck(), and setting the cache afterwards would
-    // overwrite that invalidation and keep trusting a dead session.
-    authOkUntil = Date.now() + AUTH_TTL_MS;
-
     for (const project of config.projects) {
       try {
-        await checkProject(page, config, project, state, allProjectIds, locked, summary, armed);
+        await checkProject(page, config, project, state, allProjectIds, locked, summary);
       } catch (e) {
         summary.projects[project.name] = { error: String(e).slice(0, 140) };
         log(`project ${project.name} failed`, String(e?.stack || e));
@@ -361,113 +309,11 @@ export async function runCheck(page, config, locked = false, { armed = false } =
     }
 
     state.lastSessionAlertAt = 0; // healthy session resets the cooldown
-    // Hand the inferred drop schedule back so the watch loop can aim its
-    // request budget at the next one instead of spreading it uniformly.
-    summary.schedule = inferSchedule(state.dropLog || []);
     return summary;
   } finally {
     // Always flush partial progress (unless the ledger was unreadable).
     if (!state.loadFailed) await saveState(state).catch((e) => log('saveState failed', String(e)));
   }
-}
-
-/**
- * Speculative claim, fired inside the strike window without reading the board.
- *
- * The claimable listing is served from a server-side cache that lags reality by
- * several seconds: on 2026-09-13 at 17:10 it returned the same five tasks for
- * six seconds straight while every claim against them came back "already
- * claimed by someone else". Tasks were gone before they were ever listed, so no
- * amount of polling speed can win by reading first.
- *
- * task.claimNextTask is a mutation, so it answers from live state rather than
- * that cache, and it collapses detect-then-claim into one round trip. Firing it
- * blind costs exactly one request, the same as the poll it replaces, so the
- * request budget is unchanged — it is spent on a better endpoint.
- *
- * Untargeted claiming is what the rework trap in maybeAutoClaim guards, and the
- * guard runs on this path too.
- */
-export async function strikeClaim(page, config, locked = false) {
-  // Off unless explicitly enabled: targeted claiming is what the bot's best day
-  // ran on, and this path has never won a race.
-  if (!config.autoClaim?.blindClaim) return 'disabled';
-  const state = await loadState();
-  if (state.loadFailed) return 'state-unreadable';
-  try {
-    for (const project of config.projects) {
-      if (!config.autoClaim.projects.includes(project.id)) continue;
-
-      // Reuse the snapshot the armed window already warmed, so this costs one
-      // request (the claim) rather than two.
-      const warm = state.projects[project.id]?.held;
-      const preHeld =
-        warm && Date.now() - (warm.at || 0) < HELD_HOT_REFRESH_MS
-          ? {
-              [project.id]: {
-                status: 200,
-                activeCount: warm.count,
-                activeIds: warm.ids || [],
-                reworkIds: warm.reworkIds || [],
-                tasks: warm.tasks || [],
-                cached: true,
-              },
-            }
-          : undefined;
-
-      const verdict = await maybeAutoClaim({
-        page,
-        config,
-        project,
-        state,
-        allProjectIds: config.projects.map((p) => p.id),
-        locked,
-        // Deliberately empty: no list was read, so there is no id to target and
-        // maybeAutoClaim falls through to claimNextTask.
-        claimableTaskIds: [],
-        preHeld,
-      });
-      if (verdict === 'claimed') {
-        log(`strike: claimed on ${project.name} via claimNextTask`);
-        forceHeldRefresh(state, project.id);
-        return verdict;
-      }
-      // Only a STANDING condition should end the window. Everything else -
-      // an empty queue, claim spacing, a transient 5xx - is exactly what a
-      // speculative claim expects to see while waiting for the batch, and
-      // must leave the remaining strikes available.
-      if (isStandingRefusal(verdict)) return verdict;
-    }
-    return 'miss';
-  } finally {
-    if (!state.loadFailed) await saveState(state).catch((e) => log('strike saveState failed', String(e)));
-  }
-}
-
-/**
- * Conditions that cannot change within a drop window, so further strikes are
- * pointless. Deliberately tiny.
- *
- * Everything else retries, because the guards that produce the other verdicts -
- * the 24h cap, the concurrent cap, the rework trap - are local checks that
- * spend no request at all, so re-running them costs nothing and the moment one
- * clears the next strike fires. Treating them as permanent is what broke the
- * 12:30 window: the strike ran three seconds before the 24h cap expired, read
- * "blocked: 24h cap, next slot in 0.0h" as final, and switched striking off -
- * so when the slot freed and two tasks landed a second later, only the slow
- * list path was left, and it lost both.
- *
- * The remaining entries are states a human has to change (pause, config) or a
- * broken ledger, none of which resolve on their own mid-window.
- */
-export function isStandingRefusal(verdict) {
-  return /^(paused|disabled|not-configured|dry-run|state-unreadable)/.test(String(verdict || ''));
-}
-
-/** Invalidate the warm snapshot so the next poll re-reads what we now hold. */
-function forceHeldRefresh(state, projectId) {
-  const p = state.projects[projectId];
-  if (p?.held) p.held.at = 0;
 }
 
 export async function maybeHeartbeat(config) {

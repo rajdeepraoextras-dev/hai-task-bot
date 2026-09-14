@@ -37,9 +37,9 @@ export async function loadConfig() {
   }
 
   const rawPoll = Number(cfg.pollIntervalSeconds);
-  const pollIntervalSeconds = Number.isFinite(rawPoll) ? Math.min(3600, Math.max(1, rawPoll)) : 90;
+  const pollIntervalSeconds = Number.isFinite(rawPoll) ? Math.min(3600, Math.max(3, rawPoll)) : 90;
   if (Number.isFinite(rawPoll) && rawPoll !== pollIntervalSeconds) {
-    console.warn(`[config] pollIntervalSeconds ${rawPoll} clamped to ${pollIntervalSeconds} (allowed 1-3600; the watch loop floors the effective idle gap at 800ms)`);
+    console.warn(`[config] pollIntervalSeconds ${rawPoll} clamped to ${pollIntervalSeconds} (allowed 3-3600; the watch loop also floors the effective gap at ~5s)`);
   }
 
   return {
@@ -123,14 +123,6 @@ function normalizeAutoClaim(raw, projects, problems) {
   const normalized = {
     enabled,
     dryRun: ac.dryRun !== false, // default TRUE — safe until explicitly turned off
-    // Speculative task.claimNextTask inside the drop window.
-    //
-    // OFF by default, and off in production. The bot's best day (2026-09-13,
-    // ten tasks) used targeted claims only; blind claiming was added later to
-    // beat the portal's stale listing and has never won a race. It also spends
-    // a once-a-minute cooldown that an empty board consumes just as surely as a
-    // win, so a mistimed call costs the whole window.
-    blindClaim: ac.blindClaim === true,
     projects: list.filter((id) => projectIds.has(id)),
     maxClaimsPerDay: num(ac.maxClaimsPerDay, 5, 0, 50),
     maxConcurrentClaimed: num(ac.maxConcurrentClaimed, 10, 1, 10),
