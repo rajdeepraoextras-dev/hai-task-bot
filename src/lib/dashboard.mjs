@@ -177,10 +177,21 @@ export async function buildStatus(config) {
     const inWindow = claimLog.filter((i) => now - Date.parse(i) < CLAIM_WINDOW_MS).length;
     const freesAt = nextSlotFreesAt(claimLog, new Date(now));
     const claimCap = out.config?.autoClaim?.maxClaimsPerDay ?? null;
+    // Two independent ceilings: 10 claims per rolling 24h, and 10 held at once.
+    // Submitting a task frees a concurrent slot but NOT a 24h claim slot, so
+    // either one alone can stop a claim and both need showing.
+    const concurrentCap = out.config?.autoClaim?.maxConcurrentClaimed ?? null;
+    const heldNow = Object.values(out.projects || {}).reduce(
+      (n, p) => n + (Number(p?.held?.count) || 0),
+      0,
+    );
     out.claimWindow = {
       used: inWindow,
       cap: claimCap,
       atCap: claimCap != null && inWindow >= claimCap,
+      held: heldNow,
+      concurrentCap,
+      atConcurrentCap: concurrentCap != null && heldNow >= concurrentCap,
       nextSlotAt: freesAt,
       nextSlotInSec: freesAt ? Math.max(0, Math.round((freesAt - now) / 1000)) : null,
     };

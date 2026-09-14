@@ -167,7 +167,7 @@ footer{margin-top:20px;font-size:11.5px;color:var(--faint);font-family:var(--mon
   </div>
 
   <div class="card">
-    <h2>Claim allowance &middot; rolling 24h</h2>
+    <h2>Claim allowance</h2>
     <dl id="allow" class="kv"></dl>
   </section>
 
@@ -427,12 +427,17 @@ async function tick(){
   // claim allowance — the rolling 24h window that decides if a claim can win
   const cw = d.claimWindow || {};
   const capHrs = (s) => (s == null ? '&mdash;' : (s / 3600).toFixed(1) + 'h');
+  const blocked = cw.atCap || cw.atConcurrentCap;
   $('allow').innerHTML = [
-    ['Used', (cw.used ?? '—') + ' / ' + (cw.cap ?? '—')],
-    ['Status', cw.atCap
-      ? '<span class="err">AT CAP &mdash; claims cannot succeed</span>'
-      : '<span class="ok">slots free</span>'],
-    ['Next slot', cw.atCap
+    ['Claimed in 24h', (cw.used ?? '—') + ' / ' + (cw.cap ?? '—') +
+      (cw.atCap ? ' <span class="err">full</span>' : '')],
+    ['Held right now', (cw.held ?? '—') + ' / ' + (cw.concurrentCap ?? '—') +
+      (cw.atConcurrentCap ? ' <span class="err">full</span>' : '')],
+    ['Status', blocked
+      ? '<span class="err">cannot claim &mdash; ' +
+        (cw.atCap ? '24h allowance used' : 'holding the maximum') + '</span>'
+      : '<span class="ok">can claim</span>'],
+    ['Next 24h slot', cw.atCap
       ? fmtClockSec(cw.nextSlotAt) + ' <span class="meta">(in ' + capHrs(cw.nextSlotInSec) + ')</span>'
       : 'available now'],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
