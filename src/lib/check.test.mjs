@@ -830,6 +830,13 @@ test('armed cycles pre-warm the held snapshot against an empty board', async () 
   assert.equal(heldReads, before + 1, 'an armed cycle should warm the held snapshot');
 });
 
+/** Config with blind claiming opted in — it is off by default in production. */
+const blindCfg = (over) => {
+  const c = config(over);
+  c.autoClaim.blindClaim = true;
+  return c;
+};
+
 test('strikeClaim refuses to fire while a rework task is held', async () => {
   // The claimNextTask trap: with a task flagged for rework, the server answers
   // every untargeted claim with THAT task forever, which once turned 50
@@ -850,7 +857,7 @@ test('strikeClaim refuses to fire while a rework task is held', async () => {
     },
   };
 
-  const verdict = await strikeClaim(page, config(), true);
+  const verdict = await strikeClaim(page, blindCfg(), true);
   // The guard lives in maybeAutoClaim, so the mutation is never sent. The
   // verdict surfaces as a retryable miss rather than a standing refusal,
   // because a rework task can be submitted mid-window and the guard costs no
@@ -870,7 +877,7 @@ test('strikeClaim fires claimNextTask when nothing is held for rework', async ()
     },
   };
 
-  await strikeClaim(page, config(), true);
+  await strikeClaim(page, blindCfg(), true);
   assert.equal(claimNextCalls, 1, 'should claim blind without reading the board');
 });
 
@@ -888,7 +895,7 @@ test('strikeClaim does not read the claimable listing at all', async () => {
     },
   };
 
-  await strikeClaim(page, config(), true);
+  await strikeClaim(page, blindCfg(), true);
   assert.equal(listReads, 0, 'strike path must not read the stale claimable listing');
 });
 
@@ -902,7 +909,7 @@ test('strikeClaim never claims without the lock', async () => {
       return base.evaluate(fn, arg);
     },
   };
-  await strikeClaim(page, config(), false);
+  await strikeClaim(page, blindCfg(), false);
   assert.equal(claimNextCalls, 0, 'a process without the claim lock must not claim');
 });
 
@@ -958,6 +965,43 @@ test('strikeClaim reports an empty queue as a retryable miss', async () => {
       return base.evaluate(fn, arg);
     },
   };
-  const verdict = await strikeClaim(page, config(), true);
+  const verdict = await strikeClaim(page, blindCfg(), true);
   assert.equal(isStandingRefusal(verdict), false, `"${verdict}" must not end the window`);
+});
+
+test('blind claiming is off unless explicitly enabled', async () => {
+  // The bot's best day used targeted claims only. Blind claiming must not fire
+  // just because it exists, and must never spend the once-a-minute cooldown
+  // without being asked for.
+  let claimNextCalls = 0;
+  const base = fakePage({ claimable: 0, heldByProject: { [PID]: 0 }, heldIdsByProject: { [PID]: [] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('claimNextTask')) claimNextCalls += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+
+  const verdict = await strikeClaim(page, config(), true); // config() has no blindClaim
+  assert.equal(verdict, 'disabled');
+  assert.equal(claimNextCalls, 0, 'must not touch claimNextTask when not enabled');
+});
+
+test('blind claiming still works when explicitly turned on', async () => {
+  // The switch has to be real in both directions, or "off by default" is just
+  // a dead code path nobody can verify.
+  let claimNextCalls = 0;
+  const base = fakePage({ claimable: 0, heldByProject: { [PID]: 0 }, heldIdsByProject: { [PID]: [] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('claimNextTask')) claimNextCalls += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+  const cfg = config();
+  cfg.autoClaim.blindClaim = true;
+  await strikeClaim(page, cfg, true);
+  assert.equal(claimNextCalls, 1, 'enabling it should fire exactly one call');
 });

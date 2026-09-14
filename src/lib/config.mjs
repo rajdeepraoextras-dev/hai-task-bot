@@ -123,6 +123,14 @@ function normalizeAutoClaim(raw, projects, problems) {
   const normalized = {
     enabled,
     dryRun: ac.dryRun !== false, // default TRUE — safe until explicitly turned off
+    // Speculative task.claimNextTask inside the drop window.
+    //
+    // OFF by default, and off in production. The bot's best day (2026-09-13,
+    // ten tasks) used targeted claims only; blind claiming was added later to
+    // beat the portal's stale listing and has never won a race. It also spends
+    // a once-a-minute cooldown that an empty board consumes just as surely as a
+    // win, so a mistimed call costs the whole window.
+    blindClaim: ac.blindClaim === true,
     projects: list.filter((id) => projectIds.has(id)),
     maxClaimsPerDay: num(ac.maxClaimsPerDay, 5, 0, 50),
     maxConcurrentClaimed: num(ac.maxConcurrentClaimed, 10, 1, 10),

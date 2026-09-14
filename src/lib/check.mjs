@@ -389,6 +389,9 @@ export async function runCheck(page, config, locked = false, { armed = false } =
  * guard runs on this path too.
  */
 export async function strikeClaim(page, config, locked = false) {
+  // Off unless explicitly enabled: targeted claiming is what the bot's best day
+  // ran on, and this path has never won a race.
+  if (!config.autoClaim?.blindClaim) return 'disabled';
   const state = await loadState();
   if (state.loadFailed) return 'state-unreadable';
   try {

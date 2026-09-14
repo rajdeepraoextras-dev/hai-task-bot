@@ -25,7 +25,7 @@ const HOT_GAP_MS = 1200;
 // and about 20 for the rest of the minute at this gap, comfortably inside the
 // 52/min ceiling, so the burst is an addition to yesterday's cadence rather
 // than something paid for by giving it up.
-const LOCKED_IDLE_GAP_MS = 2_500;
+const LOCKED_IDLE_GAP_MS = 2_000;
 // Minimum sleep while armed. Low enough that the poll's own round trip counts
 // toward the target gap instead of being added to it, but never zero — a busy
 // loop would burn the request budget in seconds.
@@ -149,6 +149,7 @@ const run = async () => {
       const plan0 = planNow();
       const atOrAfterDrop = (plan0.msToDrop ?? 0) <= 0;
       const striking =
+        config.autoClaim.blindClaim &&
         lock.ok &&
         !strikesOff &&
         strikes < MAX_STRIKES_PER_WINDOW &&
