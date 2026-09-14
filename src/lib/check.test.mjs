@@ -180,7 +180,7 @@ test('session expired => no project work, no claim', async () => {
   assert.deepEqual(s.projects, {});
 });
 
-test('daily cap already hit (persisted ledger) => blocks on next run', async () => {
+test('24h cap already hit (persisted ledger) => blocks on next run', async () => {
   const { writeFile } = await import('node:fs/promises');
   const page = fakePage({ claimable: 1, heldByProject: { [PID]: 0 } });
   await runCheck(page, config({ maxClaimsPerDay: 1 }), true); // claims once
@@ -191,7 +191,7 @@ test('daily cap already hit (persisted ledger) => blocks on next run', async () 
   await writeFile(STATE_PATH, JSON.stringify(st));
 
   const s2 = await runCheck(page, config({ maxClaimsPerDay: 1 }), true);
-  assert.match(s2.projects['Project Dynamo'].autoClaim, /daily cap 1\/1/);
+  assert.match(s2.projects['Project Dynamo'].autoClaim, /24h cap 1\/1/);
   const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
   assert.equal(persisted.claimLog.length, 1, 'still just the one claim');
 });

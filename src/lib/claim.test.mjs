@@ -155,7 +155,7 @@ test('global daily cap blocks (counts across projects via one shared log)', asyn
   const today = new Date().toISOString();
   const s = { ...freshState(), claimLog: [today, today, today] };
   const r = await maybeAutoClaim({ page: fakePage({ counts: [0, 0] }), config: cfg(), project, state: s, allProjectIds: ALL, locked: true });
-  assert.match(r, /^blocked: daily cap 3\/3/);
+  assert.match(r, /^blocked: 24h cap 3\/3/);
 });
 
 test('claimed-count read failure => does not claim', async () => {
@@ -465,4 +465,37 @@ test('dead ids are skipped but live ones in the same listing are still tried', a
   });
   assert.ok(!attempted.includes(T1), 'the known-dead id should be skipped');
   assert.ok(attempted.includes(T2), 'the untried id should still be attempted');
+});
+
+test('the cap is a rolling 24h window, not a calendar day', async () => {
+  // The bug that made a whole morning futile: the portal allows 10 claims per
+  // ROLLING 24 hours. Counting per calendar day reset the tally at local
+  // midnight while the server's window was still full, so the bot raced flat
+  // out for tasks the account could not accept. Claims made late "yesterday"
+  // must still count now.
+  const justUnder24h = new Date(Date.now() - 23 * 3600 * 1000).toISOString();
+  const s = { ...freshState(), claimLog: [justUnder24h, justUnder24h, justUnder24h] };
+  const r = await maybeAutoClaim({
+    page: fakePage({ counts: [0, 0] }), config: cfg(), project, state: s, allProjectIds: ALL, locked: true,
+  });
+  assert.match(r, /^blocked: 24h cap 3\/3/, 'claims from 23h ago must still count');
+});
+
+test('a claim older than 24h no longer occupies a slot', async () => {
+  const wellOver24h = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
+  const s = { ...freshState(), claimLog: [wellOver24h, wellOver24h, wellOver24h] };
+  const r = await maybeAutoClaim({
+    page: fakePage({ counts: [0, 0], claimResult: { status: 200, ok: true, serverConfirmed: false, claimedId: null, error: null, raw: '{}' } }),
+    config: cfg(), project, state: s, allProjectIds: ALL, locked: true,
+  });
+  assert.ok(!/24h cap/.test(r), `aged-out claims must free the slot, got "${r}"`);
+});
+
+test('nextSlotFreesAt reports when the oldest live claim ages out', async () => {
+  const { nextSlotFreesAt } = await import('./claim.mjs');
+  const now = new Date('2026-09-14T09:00:00Z');
+  const log = ['2026-09-13T12:30:00Z', '2026-09-13T14:00:00Z', '2026-09-12T01:00:00Z'];
+  // The 09-12 entry is already outside the window and must be ignored.
+  assert.equal(new Date(nextSlotFreesAt(log, now)).toISOString(), '2026-09-14T12:30:00.000Z');
+  assert.equal(nextSlotFreesAt([], now), null);
 });

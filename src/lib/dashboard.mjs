@@ -8,6 +8,7 @@ import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
+import { nextSlotFreesAt, CLAIM_WINDOW_MS } from './claim.mjs';
 import { getCiFor, refreshCi } from './github.mjs';
 import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 
@@ -157,6 +158,19 @@ export async function buildStatus(config) {
       nextDropAt: nextAt,
       nextDropInSec: nextAt ? Math.round((nextAt - now) / 1000) : null,
       observed: (Array.isArray(state.dropLog) ? state.dropLog : []).slice(-24),
+    };
+
+    // The portal's allowance is per rolling 24h, not per calendar day, so this
+    // is the number that decides whether a claim can succeed at all.
+    const inWindow = claimLog.filter((i) => now - Date.parse(i) < CLAIM_WINDOW_MS).length;
+    const freesAt = nextSlotFreesAt(claimLog, new Date(now));
+    const cap = out.config?.autoClaim?.maxClaimsPerDay ?? null;
+    out.claimWindow = {
+      used: inWindow,
+      cap,
+      atCap: cap != null && inWindow >= cap,
+      nextSlotAt: freesAt,
+      nextSlotInSec: freesAt ? Math.max(0, Math.round((freesAt - now) / 1000)) : null,
     };
 
     out.lastClaimAttemptAt = state.lastClaimAttemptAt || 0;

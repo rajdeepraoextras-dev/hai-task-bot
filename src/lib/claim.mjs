@@ -94,12 +94,34 @@ function dateKey(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function claimsToday(claimLog, now) {
-  const key = dateKey(now);
+export const CLAIM_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Claims inside the trailing 24 hours.
+ *
+ * The portal's allowance is 10 claims per ROLLING 24 hours, not per calendar
+ * day. Counting by calendar day reset the bot's tally at local midnight while
+ * the server's window was still full, so from midnight onward it raced flat out
+ * for tasks the account could not accept: on 2026-09-14 the ledger showed
+ * "today: 0" against a real usage of 10/10, every claim of the morning
+ * guaranteed to fail before it was sent.
+ */
+function claimsInWindow(claimLog, now) {
+  const cutoff = now.getTime() - CLAIM_WINDOW_MS;
   return (claimLog || []).filter((ts) => {
-    const d = new Date(ts);
-    return !Number.isNaN(d.getTime()) && dateKey(d) === key;
+    const t = Date.parse(ts);
+    return Number.isFinite(t) && t > cutoff;
   }).length;
+}
+
+/** When the oldest claim in the window ages out, freeing the next slot. */
+export function nextSlotFreesAt(claimLog, now = new Date()) {
+  const cutoff = now.getTime() - CLAIM_WINDOW_MS;
+  const live = (claimLog || [])
+    .map((ts) => Date.parse(ts))
+    .filter((t) => Number.isFinite(t) && t > cutoff)
+    .sort((a, b) => a - b);
+  return live.length ? live[0] + CLAIM_WINDOW_MS : null;
 }
 
 function notifyBlocked(config, rec, project, now, reason) {
@@ -196,9 +218,18 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   // Per-day cap — GLOBAL claim log.
-  const today = claimsToday(state.claimLog, now);
+  const today = claimsInWindow(state.claimLog, now);
   if (today >= ac.maxClaimsPerDay) {
-    return notifyBlocked(config, rec, project, now, `daily cap ${today}/${ac.maxClaimsPerDay}`);
+    // Racing while capped cannot win, so say when it can and spend nothing.
+    const freesAt = nextSlotFreesAt(state.claimLog, now);
+    const inH = freesAt ? ((freesAt - now.getTime()) / 3600000).toFixed(1) : '?';
+    return notifyBlocked(
+      config,
+      rec,
+      project,
+      now,
+      `24h cap ${today}/${ac.maxClaimsPerDay}, next slot in ${inH}h`,
+    );
   }
 
   // Concurrent cap — server-authoritative, summed across all projects.

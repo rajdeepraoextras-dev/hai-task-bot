@@ -167,6 +167,11 @@ footer{margin-top:20px;font-size:11.5px;color:var(--faint);font-family:var(--mon
   </div>
 
   <div class="card">
+    <h2>Claim allowance &middot; rolling 24h</h2>
+    <dl id="allow" class="kv"></dl>
+  </section>
+
+  <section class="card">
     <h2>Drop schedule</h2>
     <dl id="sched" class="kv"></dl>
   </section>
@@ -403,6 +408,17 @@ async function tick(){
     ['Active hours', hrs],
     ['Watching', (d.config.projects||[]).map(p=>esc(p.name)).join(', ') || '—'],
     ['Claimer lock', d.lock ? ('pid ' + d.lock.pid + ' &middot; ' + agoStr(d.lock.ageSec)) : 'none'],
+  ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
+
+  // claim allowance — the rolling 24h window that decides if a claim can win
+  const cw = d.claimWindow || {};
+  const capHrs = (s) => (s == null ? '&mdash;' : (s / 3600).toFixed(1) + 'h');
+  $('allow').innerHTML = [
+    ['Used', (cw.used ?? '—') + ' / ' + (cw.cap ?? '—')],
+    ['Status', cw.atCap
+      ? '<span class="err">AT CAP &mdash; claims cannot succeed</span>'
+      : '<span class="ok">slots free</span>'],
+    ['Next slot', cw.atCap ? 'in ' + capHrs(cw.nextSlotInSec) : 'available now'],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
 
   // drop schedule — the grid the bot aims its request budget at
