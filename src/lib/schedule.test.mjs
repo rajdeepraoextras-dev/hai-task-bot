@@ -294,3 +294,22 @@ test('a window id keyed on the nearest drop is stable across the drop instant', 
   // The old keying (next drop) is what broke: it changes across the instant.
   assert.notEqual(nextDropAt(s, drop - 2000), nextDropAt(s, drop + 5000));
 });
+
+test('the strike window distinguishes before the drop from after it', () => {
+  // claimNextTask allows one call a minute and an empty-board call spends it,
+  // so the watch loop only fires from the predicted instant onward. That
+  // decision reads msToDrop, which must be positive before and negative after.
+  const s = { locked: true, periodMs: 600_000, phaseMs: 10_000 };
+  const drop = T('2026-09-14T13:10:10Z');
+
+  const before = pollGapMs(s, drop - 2000);
+  assert.equal(before.tier, 'strike', 'still inside the window');
+  assert.ok(before.msToDrop > 0, 'before the drop must read as ahead');
+
+  const after = pollGapMs(s, drop + 3000);
+  assert.equal(after.tier, 'strike');
+  assert.ok(after.msToDrop < 0, 'after the drop must read as behind');
+
+  // Exactly on the instant counts as fireable, not as lead-in.
+  assert.ok(pollGapMs(s, drop).msToDrop <= 0);
+});

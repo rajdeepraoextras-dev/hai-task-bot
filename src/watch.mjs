@@ -129,8 +129,22 @@ const run = async () => {
       // The claimable listing lags reality by seconds, so reading first loses
       // the race however fast the read is; claimNextTask answers from live
       // state. Same one request per cycle, spent on a better endpoint.
+      // Fire only from the predicted instant onward, never during the lead-in.
+      //
+      // claimNextTask grants one call a minute, and an empty-board call spends
+      // it just as surely as a winning one. At 18:40 the first strike went out
+      // two seconds BEFORE the batch was due, came back "no task available",
+      // and locked the endpoint for the next 58 seconds - so the shot was gone
+      // before there was anything to claim. Being a moment late still gets a
+      // live call; being early guarantees a wasted one.
+      const plan0 = planNow();
+      const atOrAfterDrop = (plan0.msToDrop ?? 0) <= 0;
       const striking =
-        lock.ok && !strikesOff && strikes < MAX_STRIKES_PER_WINDOW && currentTier() === 'strike';
+        lock.ok &&
+        !strikesOff &&
+        strikes < MAX_STRIKES_PER_WINDOW &&
+        plan0.tier === 'strike' &&
+        (atOrAfterDrop || hot);
 
       let summary = null;
       if (striking) {
