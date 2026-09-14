@@ -202,18 +202,17 @@ export async function buildStatus(config) {
     // Submitting a task frees a concurrent slot but NOT a 24h claim slot, so
     // either one alone can stop a claim and both need showing.
     const concurrentCap = out.config?.autoClaim?.maxConcurrentClaimed ?? null;
-    const heldNow = Object.values(out.projects || {}).reduce(
-      (n, p) => n + (Number(p?.held?.count) || 0),
-      0,
-    );
+    // Read from `state`, not `out.projects`: this block runs before out.projects
+    // is built, so reducing over it silently yielded zero - the panel reported
+    // "0 held, blind claim ready" while a rework task was in fact held and
+    // blocking it.
+    const heldSnapshots = Object.values(state.projects || {}).map((p) => p?.held).filter(Boolean);
+    const heldNow = heldSnapshots.reduce((n, h) => n + (Number(h.count) || 0), 0);
     // Holding a rework task blocks the blind-claim path: claimNextTask would
     // just re-offer the task already held. Reworks pay the same as fresh work,
     // so submitting one promptly is worth real claims, and that is only
     // actionable if it is visible.
-    const reworkHeld = Object.values(out.projects || {}).reduce(
-      (n, p) => n + ((p?.held?.reworkIds || []).length || 0),
-      0,
-    );
+    const reworkHeld = heldSnapshots.reduce((n, h) => n + ((h.reworkIds || []).length || 0), 0);
     out.claimWindow = {
       reworkHeld,
       blindBlocked: reworkHeld > 0,
