@@ -306,6 +306,25 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       wins = all.filter((r) => r.serverConfirmed && !lostTheRace(r));
       lostCount = all.filter(lostTheRace).length;
       errCount = all.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
+
+      // A volley that wins nothing must say WHY in the server's own words.
+      // "already has an active claim" has been read as "another fellow took
+      // this task", but it reads equally as "you already have an active
+      // claim" — a per-fellow limit, which would make every attempt futile no
+      // matter how fast or how many tasks are on the board. Without the raw
+      // text the two are indistinguishable, and 48 available tasks producing
+      // twelve straight losses is far more consistent with the second.
+      if (!wins.length && all.length) {
+        const seen = new Map();
+        for (const r of all) {
+          const key = `${r.status}: ${String(r.error || '').slice(0, 160)}`;
+          seen.set(key, (seen.get(key) || 0) + 1);
+        }
+        const detail = [...seen.entries()].map(([k, n]) => `${n}x [${k}]`).join(' | ');
+        log(`autoclaim: volley won nothing on ${project.name} — ${detail}`);
+        const sample = all.find((r) => r.raw);
+        if (sample) log(`autoclaim: sample response — ${String(sample.raw).slice(0, 400)}`);
+      }
       res = wins[0] || all.find((r) => !lostTheRace(r)) || all[0];
       if (tried > 1) {
         log(
