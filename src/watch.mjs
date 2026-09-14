@@ -1,7 +1,7 @@
 import { loadConfig } from './lib/config.mjs';
 import { launchContext } from './lib/browser.mjs';
 import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
-import { runCheck, maybeHeartbeat } from './lib/check.mjs';
+import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
@@ -75,6 +75,23 @@ const run = async () => {
     extraWaitMs = 0;
     try {
       if (lock.ok) await refreshClaimLock();
+      // Blind claim: ask the server directly for a task, independent of the
+      // claimable listing.
+      //
+      // The listing is served from a cache several seconds behind reality - it
+      // hands back tasks other fellows already hold, which is why every
+      // targeted attempt on 2026-09-14 lost. task.claimNextTask answers from
+      // live state instead, and at 19:00 it took a task while the board still
+      // read zero.
+      //
+      // Fired every cycle with no scheduling of its own: the endpoint's own
+      // ~60s cooldown, tracked in claim.mjs, sets the real rate, so this costs
+      // about one request a minute.
+      if (config.autoClaim.blindClaim && lock.ok) {
+        const verdict = await strikeClaim(page, config, lock.ok);
+        if (verdict === 'claimed') await log('blind claim: took a task via claimNextTask');
+      }
+
       const summary = await runCheck(page, config, lock.ok);
       hot = !!summary.hot;
       await log('poll', summary);
