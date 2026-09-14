@@ -371,6 +371,80 @@ export async function runCheck(page, config, locked = false, { armed = false } =
   }
 }
 
+/**
+ * Speculative claim, fired inside the strike window without reading the board.
+ *
+ * The claimable listing is served from a server-side cache that lags reality by
+ * several seconds: on 2026-09-13 at 17:10 it returned the same five tasks for
+ * six seconds straight while every claim against them came back "already
+ * claimed by someone else". Tasks were gone before they were ever listed, so no
+ * amount of polling speed can win by reading first.
+ *
+ * task.claimNextTask is a mutation, so it answers from live state rather than
+ * that cache, and it collapses detect-then-claim into one round trip. Firing it
+ * blind costs exactly one request, the same as the poll it replaces, so the
+ * request budget is unchanged — it is spent on a better endpoint.
+ *
+ * Untargeted claiming is what the rework trap in maybeAutoClaim guards, and the
+ * guard runs on this path too.
+ */
+export async function strikeClaim(page, config, locked = false) {
+  const state = await loadState();
+  if (state.loadFailed) return 'state-unreadable';
+  try {
+    for (const project of config.projects) {
+      if (!config.autoClaim.projects.includes(project.id)) continue;
+
+      // Reuse the snapshot the armed window already warmed, so this costs one
+      // request (the claim) rather than two.
+      const warm = state.projects[project.id]?.held;
+      const preHeld =
+        warm && Date.now() - (warm.at || 0) < HELD_HOT_REFRESH_MS
+          ? {
+              [project.id]: {
+                status: 200,
+                activeCount: warm.count,
+                activeIds: warm.ids || [],
+                reworkIds: warm.reworkIds || [],
+                tasks: warm.tasks || [],
+                cached: true,
+              },
+            }
+          : undefined;
+
+      const verdict = await maybeAutoClaim({
+        page,
+        config,
+        project,
+        state,
+        allProjectIds: config.projects.map((p) => p.id),
+        locked,
+        // Deliberately empty: no list was read, so there is no id to target and
+        // maybeAutoClaim falls through to claimNextTask.
+        claimableTaskIds: [],
+        preHeld,
+      });
+      if (verdict === 'claimed') {
+        log(`strike: claimed on ${project.name} via claimNextTask`);
+        forceHeldRefresh(state, project.id);
+        return verdict;
+      }
+      // A trap refusal or a hard block means every later attempt this window
+      // would fail the same way; stop rather than hammering the endpoint.
+      if (/^(no-claim:|blocked:|paused|disabled)/.test(verdict || '')) return verdict;
+    }
+    return 'miss';
+  } finally {
+    if (!state.loadFailed) await saveState(state).catch((e) => log('strike saveState failed', String(e)));
+  }
+}
+
+/** Invalidate the warm snapshot so the next poll re-reads what we now hold. */
+function forceHeldRefresh(state, projectId) {
+  const p = state.projects[projectId];
+  if (p?.held) p.held.at = 0;
+}
+
 export async function maybeHeartbeat(config) {
   if (!config.heartbeatHours) return;
   const state = await loadState();

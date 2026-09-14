@@ -25,7 +25,7 @@ globalThis.fetch = async (url, opts, ...rest) => {
 const drainMessages = () => sentMessages.splice(0).join('\n---\n');
 
 const { STATE_PATH } = await import('./paths.mjs');
-const { runCheck, forceAuthRecheck } = await import('./check.mjs');
+const { runCheck, forceAuthRecheck, strikeClaim } = await import('./check.mjs');
 
 const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
 
@@ -811,4 +811,76 @@ test('armed cycles pre-warm the held snapshot against an empty board', async () 
   await ageSnapshot();
   await runCheck(page, config(), true, { armed: true });
   assert.equal(heldReads, before + 1, 'an armed cycle should warm the held snapshot');
+});
+
+test('strikeClaim refuses to fire while a rework task is held', async () => {
+  // The claimNextTask trap: with a task flagged for rework, the server answers
+  // every untargeted claim with THAT task forever, which once turned 50
+  // available tasks into 310 re-affirmations and one claim. Blind claiming must
+  // refuse outright rather than burn the drop window on it.
+  let claimNextCalls = 0;
+  const base = fakePage({
+    claimable: 0,
+    heldByProject: { [PID]: 1 },
+    heldIdsByProject: { [PID]: ['h1'] },
+    reworkIdsByProject: { [PID]: ['h1'] },
+  });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('claimNextTask')) claimNextCalls += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+
+  const verdict = await strikeClaim(page, config(), true);
+  assert.equal(claimNextCalls, 0, 'must not call claimNextTask while holding rework');
+  assert.match(verdict, /rework/);
+});
+
+test('strikeClaim fires claimNextTask when nothing is held for rework', async () => {
+  let claimNextCalls = 0;
+  const base = fakePage({ claimable: 0, heldByProject: { [PID]: 1 }, heldIdsByProject: { [PID]: ['h1'] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('claimNextTask')) claimNextCalls += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+
+  await strikeClaim(page, config(), true);
+  assert.equal(claimNextCalls, 1, 'should claim blind without reading the board');
+});
+
+test('strikeClaim does not read the claimable listing at all', async () => {
+  // The whole point: the listing is stale, so the strike path must not spend a
+  // request on it or wait for it.
+  let listReads = 0;
+  const base = fakePage({ claimable: 3, heldByProject: { [PID]: 0 }, heldIdsByProject: { [PID]: [] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      const src = fn.toString();
+      if (src.includes('getAllClaimableTasksForFellow') || src.includes('hasClaimableTaskForFellow')) listReads += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+
+  await strikeClaim(page, config(), true);
+  assert.equal(listReads, 0, 'strike path must not read the stale claimable listing');
+});
+
+test('strikeClaim never claims without the lock', async () => {
+  let claimNextCalls = 0;
+  const base = fakePage({ claimable: 0, heldByProject: { [PID]: 0 }, heldIdsByProject: { [PID]: [] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('claimNextTask')) claimNextCalls += 1;
+      return base.evaluate(fn, arg);
+    },
+  };
+  await strikeClaim(page, config(), false);
+  assert.equal(claimNextCalls, 0, 'a process without the claim lock must not claim');
 });

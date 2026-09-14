@@ -230,6 +230,26 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     }
   }
   const targeted = targets.length > 0 && Boolean(claimerId);
+
+  // The claimNextTask trap.
+  //
+  // Untargeted claiming means asking the server for "my next task". While any
+  // task you hold is flagged task_needs_fixing / task_fix_in_progress, it
+  // answers with THAT task every single time and never reaches the open queue:
+  // that is how 50 available tasks once produced 310 re-affirmations and one
+  // claim. Naming an id sidesteps it, so the targeted path is unaffected — but
+  // the fallback has to refuse outright, or it burns the whole drop window
+  // re-claiming something already held.
+  if (!targeted) {
+    const rework = before.perProject[project.id]?.reworkIds || [];
+    if (rework.length) {
+      log(
+        `autoclaim: refusing untargeted claim on ${project.name} — holding ${rework.length} task(s) ` +
+          `flagged for rework, which claimNextTask would return instead of a new task`,
+      );
+      return 'no-claim:rework-would-trap';
+    }
+  }
   if (!targeted && (claimableTaskIds || []).length > 0) {
     log(
       `autoclaim: no targetable id on ${project.name} ` +

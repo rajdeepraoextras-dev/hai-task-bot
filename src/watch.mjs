@@ -1,12 +1,12 @@
 import { loadConfig } from './lib/config.mjs';
 import { launchContext } from './lib/browser.mjs';
 import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
-import { runCheck, maybeHeartbeat } from './lib/check.mjs';
+import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
-import { pollGapMs, describeSchedule } from './lib/schedule.mjs';
+import { pollGapMs, describeSchedule, nextDropAt } from './lib/schedule.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -20,6 +20,10 @@ const LOCKED_IDLE_GAP_MS = 10_000;
 // toward the target gap instead of being added to it, but never zero — a busy
 // loop would burn the request budget in seconds.
 const ARMED_FLOOR_MS = 90;
+// Speculative claims allowed per drop window. Bounded so a portal that simply
+// has nothing to give cannot be hammered for the whole window, and so a bad
+// window costs a known number of requests rather than an open-ended one.
+const MAX_STRIKES_PER_WINDOW = 12;
 
 const run = async () => {
   const config = await loadConfig();
@@ -79,38 +83,86 @@ const run = async () => {
   let hot = false; // tasks are on the board and claimable -> poll aggressively
   let schedule = { locked: false }; // inferred drop grid, refreshed every cycle
   let armed = false; // a drop is predicted imminently -> keep caches warm
+  let strikes = 0; // speculative claims fired in the current window
+  let strikeWindowId = null; // which predicted drop those strikes belong to
+  let strikesOff = false; // this window refused (rework trap, cap, pause)
   let lastScheduleNote = '';
+
+  // The cadence plan for right now. Used both to decide whether we are in the
+  // strike window and to size the sleep at the end of the cycle, so the two
+  // can never disagree about which tier we are in.
+  const planNow = () =>
+    pollGapMs(schedule, Date.now(), {
+      idleGapMs: config.pollIntervalSeconds * 1000,
+      lockedIdleGapMs: LOCKED_IDLE_GAP_MS,
+    });
+  const currentTier = () => planNow().tier;
 
   while (!stopping) {
     const started = Date.now();
     extraWaitMs = 0;
     try {
       if (lock.ok) await refreshClaimLock();
-      const summary = await runCheck(page, config, lock.ok, { armed });
-      hot = !!summary.hot;
-      if (summary.schedule) {
-        schedule = summary.schedule;
-        // Log only on change: this is once-a-lock information, not per-poll.
-        const note = describeSchedule(schedule).replace(/, next in .*/, '');
-        if (note !== lastScheduleNote) {
-          lastScheduleNote = note;
-          await log(`drop schedule: ${note}`);
-        }
+
+      // Reset the strike budget when a new predicted drop comes into view.
+      const windowId = nextDropAt(schedule, Date.now());
+      if (windowId !== strikeWindowId) {
+        strikeWindowId = windowId;
+        strikes = 0;
+        strikesOff = false;
       }
-      await log('poll', summary);
-      await maybeHeartbeat(config);
+
+      // Inside the strike window, claim blind instead of reading the board.
+      // The claimable listing lags reality by seconds, so reading first loses
+      // the race however fast the read is; claimNextTask answers from live
+      // state. Same one request per cycle, spent on a better endpoint.
+      const striking =
+        lock.ok && !strikesOff && strikes < MAX_STRIKES_PER_WINDOW && currentTier() === 'strike';
+
+      let summary = null;
+      if (striking) {
+        strikes += 1;
+        const verdict = await strikeClaim(page, config, lock.ok);
+        if (verdict !== 'miss') {
+          await log(`strike ${strikes}/${MAX_STRIKES_PER_WINDOW}: ${verdict}`);
+          // Either we took a task or we hit a standing refusal; both mean the
+          // remaining strikes this window would achieve nothing.
+          strikesOff = true;
+        }
+        // A win still needs a normal cycle to reconcile the held list and
+        // notify; a miss skips the poll entirely, which is what keeps this to
+        // one request per cycle rather than two.
+        if (verdict === 'claimed') summary = await runCheck(page, config, lock.ok, { armed });
+      } else {
+        summary = await runCheck(page, config, lock.ok, { armed });
+      }
+
+      if (summary) {
+        hot = !!summary.hot;
+        if (summary.schedule) {
+          schedule = summary.schedule;
+          // Log only on change: this is once-a-lock information, not per-poll.
+          const note = describeSchedule(schedule).replace(/, next in .*/, '');
+          if (note !== lastScheduleNote) {
+            lastScheduleNote = note;
+            await log(`drop schedule: ${note}`);
+          }
+        }
+        await log('poll', summary);
+        await maybeHeartbeat(config);
+      }
       if (consecutiveFailures > 0) await log(`recovered after ${consecutiveFailures} failed cycle(s)`);
       consecutiveFailures = 0;
       stuckAlerted = false;
 
       // The portal rate-limits at ~60 req/min — honour a 429's Retry-After.
-      if (summary.rateLimitedForSec) {
+      if (summary?.rateLimitedForSec) {
         extraWaitMs = summary.rateLimitedForSec * 1000;
         await log(`rate limited — pausing ${summary.rateLimitedForSec}s`);
       } else if (
         // Nothing to do but poll: sitting at the concurrent-claim ceiling, or
         // notify-only with tasks around. Slow right down to spare the API.
-        Object.values(summary.projects || {}).some(
+        Object.values(summary?.projects || {}).some(
           (p) => typeof p === 'object' && /^blocked: holding \d+\/\d+/.test(p.autoClaim || ''),
         )
       ) {
@@ -157,8 +209,7 @@ const run = async () => {
     // portal's rate limit, because it spends the budget evenly across ten
     // minutes in which nine and a half are empty. Aiming the same budget at the
     // predicted instant buys sub-second resolution where races are decided.
-    const uniform = config.pollIntervalSeconds * 1000;
-    const plan = pollGapMs(schedule, Date.now(), { idleGapMs: uniform, lockedIdleGapMs: LOCKED_IDLE_GAP_MS });
+    const plan = planNow();
     armed = !!plan.armed;
     const target = hot ? HOT_GAP_MS : plan.gapMs;
     // `target` is the gap between poll *starts*, so the time the poll itself
