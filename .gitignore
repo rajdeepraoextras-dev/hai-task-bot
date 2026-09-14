@@ -3,3 +3,4 @@ data/
 config.json
 *.log
 bin/
+data/supervisor.log
