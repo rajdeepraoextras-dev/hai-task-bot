@@ -25,6 +25,26 @@ const HELD_NAG_COOLDOWN_MS = 12 * 60 * 60 * 1000; // mention an already-held tas
 // tasks and claiming them, on the one request whose latency decides the race.
 // Keeping it fresh moves that read off the critical path for about five
 // requests a minute, well inside the budget.
+/**
+ * How long an "authenticated" verdict is trusted.
+ *
+ * checkAuth cost a profile.getSelf on EVERY cycle, so a poll cost two requests
+ * rather than one. At a 2s interval that is 60 requests a minute against a poll
+ * ceiling of 46: the limiter saturated, and when 33 tasks landed on 2026-09-14
+ * the held read and the claim volley queued behind throttled polls for seven
+ * seconds - by which time every task was gone.
+ *
+ * A session does not expire between two polls seconds apart, and a 401 from any
+ * real call invalidates this immediately via forceAuthRecheck().
+ */
+const AUTH_TTL_MS = 60 * 1000;
+let authOkUntil = 0;
+
+/** Drop the cached verdict, so the next cycle re-checks. */
+export function forceAuthRecheck() {
+  authOkUntil = 0;
+}
+
 const HELD_REFRESH_MS = 12 * 1000;
 // ...but while tasks are on the board the loop runs many times a minute, and the
 // request budget is the scarce resource. Re-reading the held list on EVERY hot
@@ -62,6 +82,9 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   const prevKeys = new Set(prev.keys || []);
 
   if (res.status !== 200) {
+    // A 401/403 means the cached "authenticated" verdict is wrong. Drop it so
+    // the next cycle re-checks rather than polling a dead session for a minute.
+    if (res.status === 401 || res.status === 403) forceAuthRecheck();
     summary.projects[project.name] = `error ${res.status}`;
     if (res.status === 429) {
       const wait = Math.min(120, Math.max(15, res.retryAfterSeconds || 30));
@@ -281,7 +304,7 @@ export async function runCheck(page, config, locked = false) {
   }
 
   try {
-    let auth = await checkAuth(page);
+    let auth = Date.now() < authOkUntil ? 'ok' : await checkAuth(page);
     if (auth !== 'ok') {
       // Covers both a genuine session expiry and the very first call on a
       // fresh page that has never been navigated anywhere yet.
@@ -306,6 +329,11 @@ export async function runCheck(page, config, locked = false) {
       }
       return summary;
     }
+
+    // Cache the verdict BEFORE the project loop, not after: a 401 inside the
+    // loop calls forceAuthRecheck(), and setting the cache afterwards would
+    // overwrite that invalidation and keep trusting a dead session.
+    authOkUntil = Date.now() + AUTH_TTL_MS;
 
     for (const project of config.projects) {
       try {

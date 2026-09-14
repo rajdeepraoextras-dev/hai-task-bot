@@ -1,6 +1,6 @@
 // Integration test for runCheck -> checkProject -> maybeAutoClaim wiring.
 // Fakes a Playwright page; no browser, no network.
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +25,12 @@ globalThis.fetch = async (url, opts, ...rest) => {
 const drainMessages = () => sentMessages.splice(0).join('\n---\n');
 
 const { STATE_PATH } = await import('./paths.mjs');
-const { runCheck } = await import('./check.mjs');
+const { runCheck, forceAuthRecheck } = await import('./check.mjs');
+
+// The auth verdict is cached in module state, so it leaks between tests: one
+// test's successful check would satisfy the next, hiding whether that test
+// actually re-checked.
+beforeEach(() => forceAuthRecheck());
 
 const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
 
