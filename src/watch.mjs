@@ -13,10 +13,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Gap between polls while tasks are actually on the board.
 const HOT_GAP_MS = 1200;
-// Gap between predicted drops once the grid is locked. Deliberately slower than
-// the uniform interval: those minutes are reliably empty, and the requests saved
-// are what pay for the sub-second burst at the next drop.
-const LOCKED_IDLE_GAP_MS = 10_000;
+// Gap between predicted drops once the grid is locked.
+//
+// This was 10s, to bank requests for the burst. That was a bad trade: roughly a
+// third of arrivals are off-grid, and relaxing to 10s meant finding those up to
+// ten seconds late - the exact latency that lost races before any of this work
+// started. On 2026-09-13, when the bot took ten tasks, it polled a flat 2s and
+// never idled.
+//
+// The budget allows both. A drop minute costs about 24 requests for the burst
+// and about 20 for the rest of the minute at this gap, comfortably inside the
+// 52/min ceiling, so the burst is an addition to yesterday's cadence rather
+// than something paid for by giving it up.
+const LOCKED_IDLE_GAP_MS = 2_500;
 // Minimum sleep while armed. Low enough that the poll's own round trip counts
 // toward the target gap instead of being added to it, but never zero — a busy
 // loop would burn the request budget in seconds.

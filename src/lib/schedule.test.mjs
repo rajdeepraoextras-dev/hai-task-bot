@@ -188,11 +188,13 @@ test('a full period stays inside the request budget', () => {
     assert.ok(polls < 5000, 'gap schedule failed to advance');
   }
   // Budget is per-minute; the burst is what has to fit.
+  // Modelled with the real between-drops gap, not a relaxed one: the burst has
+  // to fit ALONGSIDE yesterday's cadence, not instead of it.
   let burst = 0;
   let b = T('2026-09-13T15:09:45Z');
   const burstEnd = b + 60_000;
   while (b < burstEnd) {
-    b += pollGapMs(s, b, { idleGapMs: 12_000 }).gapMs;
+    b += pollGapMs(s, b, { idleGapMs: 2_500, lockedIdleGapMs: 2_500 }).gapMs;
     burst++;
   }
   assert.ok(burst <= 52, `burst minute uses ${burst} requests, over the 52/min budget`);
