@@ -71,6 +71,28 @@ function pruneDead(state, now) {
   return state.deadTasks;
 }
 
+/**
+ * Rate-limits the rework-block notice to state CHANGES plus an hourly reminder.
+ *
+ * Returns true when the line is worth writing. Module-level rather than in the
+ * persisted state: this is purely about log volume, and a restart re-announcing
+ * the block once is correct behaviour, not a bug.
+ */
+const REWORK_BLOCK_REMIND_MS = 60 * 60 * 1000;
+const reworkBlockSeen = new Map();
+export function noteReworkBlock(projectId, reworkIds, now = Date.now()) {
+  const key = [...reworkIds].map(String).sort().join(',');
+  const prev = reworkBlockSeen.get(projectId);
+  if (prev && prev.key === key && now - prev.at < REWORK_BLOCK_REMIND_MS) return false;
+  reworkBlockSeen.set(projectId, { key, at: now });
+  return true;
+}
+
+/** Forget the block so it is announced again if it returns. Called when it clears. */
+export function clearReworkBlock(projectId) {
+  reworkBlockSeen.delete(projectId);
+}
+
 /** The 409 that means someone else holds it — as opposed to any other conflict. */
 function claimedByAnother(res) {
   return res.status === 409 && /already has an active claim/i.test(String(res.error || ''));
@@ -338,6 +360,7 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   // the fallback has to refuse outright, or it burns the whole drop window
   // re-claiming something already held.
   if (!targeted) {
+    if (!(before.perProject[project.id]?.reworkIds || []).length) clearReworkBlock(project.id);
     // The server's own cooldown on this endpoint. Calling inside it is refused
     // and achieves nothing, so spend no request at all.
     const okAt = Number(state.claimNextOkAt) || 0;
@@ -346,10 +369,17 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     }
     const rework = before.perProject[project.id]?.reworkIds || [];
     if (rework.length) {
-      log(
-        `autoclaim: refusing untargeted claim on ${project.name} — holding ${rework.length} task(s) ` +
-          `flagged for rework, which claimNextTask would return instead of a new task`,
-      );
+      // Log the state, not every check of it. Blind claiming runs each poll
+      // cycle, so an unchanged block wrote this line several times a minute and
+      // buried everything else in the log. Say it when it starts, when the set
+      // of blocking tasks changes, and once an hour while it persists.
+      if (noteReworkBlock(project.id, rework)) {
+        log(
+          `autoclaim: blind claiming blocked on ${project.name} — holding ${rework.length} task(s) ` +
+            `flagged for rework (${rework.map((id) => String(id).slice(0, 8)).join(', ')}), which ` +
+            `claimNextTask would return instead of a new task. Submit them to re-enable it.`,
+        );
+      }
       return 'no-claim:rework-would-trap';
     }
   }
