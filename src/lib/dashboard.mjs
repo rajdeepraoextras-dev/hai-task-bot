@@ -114,6 +114,9 @@ export async function buildStatus(config) {
           maxClaimsPerDay: config.autoClaim.maxClaimsPerDay,
           maxConcurrentClaimed: config.autoClaim.maxConcurrentClaimed,
           minSecondsBetweenClaims: config.autoClaim.minSecondsBetweenClaims,
+          // Whether the speculative claimNextTask path is armed. It was absent
+          // here, so the panel could not distinguish "off" from "unknown".
+          blindClaim: config.autoClaim.blindClaim === true,
           activeHours: config.autoClaim.activeHours,
           projects: config.autoClaim.projects,
         }

@@ -433,6 +433,9 @@ async function tick(){
       (cw.atCap ? ' <span class="err">full</span>' : '')],
     ['Held right now', (cw.held ?? '—') + ' / ' + (cw.concurrentCap ?? '—') +
       (cw.atConcurrentCap ? ' <span class="err">full</span>' : '')],
+    ['Blind claim', d.config?.autoClaim?.blindClaim
+      ? '<span class="ok">on</span> <span class="meta">(claims past the stale listing)</span>'
+      : '<span class="warn">off</span> <span class="meta">(targeted claims only)</span>'],
     ['Status', blocked
       ? '<span class="err">cannot claim &mdash; ' +
         (cw.atCap ? '24h allowance used' : 'holding the maximum') + '</span>'
