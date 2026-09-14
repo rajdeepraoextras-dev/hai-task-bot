@@ -514,6 +514,17 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     return `retry:${res.status}`;
   }
 
+  // An empty queue is not a failure. claimNextTask answers with
+  // "no_task_available" when there is simply nothing to take, which is the
+  // ordinary outcome of a speculative claim fired a moment before the batch
+  // lands. Treating it as a failed claim both alarmed the user several times
+  // per drop window and, worse, read as a standing refusal that switched the
+  // strike path off for the rest of the window — so the one cycle that would
+  // have caught the drop never fired.
+  if (res.status === 200 && /no_task_available/i.test(String(res.raw || ''))) {
+    return 'empty';
+  }
+
   const detail = res.error ? `, ${escapeHtml(String(res.error).slice(0, 120))}` : '';
   await sendTelegram(
     config,

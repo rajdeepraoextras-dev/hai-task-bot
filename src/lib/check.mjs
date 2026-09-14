@@ -429,14 +429,29 @@ export async function strikeClaim(page, config, locked = false) {
         forceHeldRefresh(state, project.id);
         return verdict;
       }
-      // A trap refusal or a hard block means every later attempt this window
-      // would fail the same way; stop rather than hammering the endpoint.
-      if (/^(no-claim:|blocked:|paused|disabled)/.test(verdict || '')) return verdict;
+      // Only a STANDING condition should end the window. Everything else -
+      // an empty queue, claim spacing, a transient 5xx - is exactly what a
+      // speculative claim expects to see while waiting for the batch, and
+      // must leave the remaining strikes available.
+      if (isStandingRefusal(verdict)) return verdict;
     }
     return 'miss';
   } finally {
     if (!state.loadFailed) await saveState(state).catch((e) => log('strike saveState failed', String(e)));
   }
+}
+
+/**
+ * Conditions that will not change before the next drop, so there is no point
+ * spending further strikes on this window. Deliberately an allowlist: an
+ * unrecognised verdict retries (bounded by the caller's per-window budget)
+ * rather than silently disabling the fast path, which is how "no task
+ * available" once switched striking off four seconds before the batch landed.
+ */
+export function isStandingRefusal(verdict) {
+  return /^(no-claim:rework-would-trap|no-claim:all-listed-are-dead|blocked:|paused|disabled|not-configured|dry-run|state-unreadable)/.test(
+    String(verdict || ''),
+  );
 }
 
 /** Invalidate the warm snapshot so the next poll re-reads what we now hold. */

@@ -25,7 +25,7 @@ globalThis.fetch = async (url, opts, ...rest) => {
 const drainMessages = () => sentMessages.splice(0).join('\n---\n');
 
 const { STATE_PATH } = await import('./paths.mjs');
-const { runCheck, forceAuthRecheck, strikeClaim } = await import('./check.mjs');
+const { runCheck, forceAuthRecheck, strikeClaim, isStandingRefusal } = await import('./check.mjs');
 
 const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
 
@@ -883,4 +883,49 @@ test('strikeClaim never claims without the lock', async () => {
   };
   await strikeClaim(page, config(), false);
   assert.equal(claimNextCalls, 0, 'a process without the claim lock must not claim');
+});
+
+test('an empty queue leaves the rest of the strike window available', () => {
+  // The 09:10 failure: the first strike fired 4s before the batch landed, got
+  // "no_task_available", and that was read as a standing refusal — so striking
+  // was off when the five tasks actually arrived, and the slow path lost 5/5.
+  assert.equal(isStandingRefusal('empty'), false);
+  assert.equal(isStandingRefusal('no-claim:200'), false);
+  assert.equal(isStandingRefusal('spacing 0s/1s'), false);
+  assert.equal(isStandingRefusal('retry:503'), false);
+  assert.equal(isStandingRefusal('lost-race'), false);
+});
+
+test('conditions that cannot change before the next drop do end the window', () => {
+  assert.equal(isStandingRefusal('no-claim:rework-would-trap'), true);
+  assert.equal(isStandingRefusal('no-claim:all-listed-are-dead'), true);
+  assert.equal(isStandingRefusal('blocked: holding 10/10'), true);
+  assert.equal(isStandingRefusal('paused'), true);
+  assert.equal(isStandingRefusal('disabled'), true);
+});
+
+test('an unrecognised verdict retries rather than disabling the fast path', () => {
+  // Allowlist, not denylist: a verdict nobody anticipated must not be able to
+  // switch striking off for a whole window.
+  assert.equal(isStandingRefusal('something-new-from-the-portal'), false);
+  assert.equal(isStandingRefusal(undefined), false);
+});
+
+test('strikeClaim reports an empty queue as a retryable miss', async () => {
+  const base = fakePage({ claimable: 0, heldByProject: { [PID]: 0 }, heldIdsByProject: { [PID]: [] } });
+  const page = {
+    ...base,
+    async evaluate(fn, arg) {
+      if (fn.toString().includes('claimNextTask')) {
+        return {
+          status: 200, ok: true, serverConfirmed: false, claimedId: null,
+          claimedTaskStatus: null, link: null, error: null,
+          raw: '[{"result":{"data":{"json":{"status":"no_task_available","task":null}}}}]',
+        };
+      }
+      return base.evaluate(fn, arg);
+    },
+  };
+  const verdict = await strikeClaim(page, config(), true);
+  assert.equal(isStandingRefusal(verdict), false, `"${verdict}" must not end the window`);
 });
