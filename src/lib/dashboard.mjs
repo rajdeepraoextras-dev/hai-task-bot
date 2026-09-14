@@ -127,9 +127,6 @@ export async function buildStatus(config) {
           maxClaimsPerDay: config.autoClaim.maxClaimsPerDay,
           maxConcurrentClaimed: config.autoClaim.maxConcurrentClaimed,
           minSecondsBetweenClaims: config.autoClaim.minSecondsBetweenClaims,
-          // Whether the speculative claimNextTask path is armed. It was absent
-          // here, so the panel could not distinguish "off" from "unknown".
-          blindClaim: config.autoClaim.blindClaim === true,
           activeHours: config.autoClaim.activeHours,
           projects: config.autoClaim.projects,
         }
@@ -208,14 +205,11 @@ export async function buildStatus(config) {
     // blocking it.
     const heldSnapshots = Object.values(state.projects || {}).map((p) => p?.held).filter(Boolean);
     const heldNow = heldSnapshots.reduce((n, h) => n + (Number(h.count) || 0), 0);
-    // Holding a rework task blocks the blind-claim path: claimNextTask would
-    // just re-offer the task already held. Reworks pay the same as fresh work,
-    // so submitting one promptly is worth real claims, and that is only
-    // actionable if it is visible.
+    // Rework tasks occupy claim slots until they are submitted, so they are
+    // worth reporting separately from the plain held count.
     const reworkHeld = heldSnapshots.reduce((n, h) => n + ((h.reworkIds || []).length || 0), 0);
     out.claimWindow = {
       reworkHeld,
-      blindBlocked: reworkHeld > 0,
       used: inWindow,
       cap: claimCap,
       atCap: claimCap != null && inWindow >= claimCap,

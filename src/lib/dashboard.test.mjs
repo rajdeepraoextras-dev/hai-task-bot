@@ -38,7 +38,6 @@ test('held and rework counts reflect the real state, not an empty object', async
   const s = await buildStatus(cfg);
   assert.equal(s.claimWindow.held, 1, 'a held task must be counted');
   assert.equal(s.claimWindow.reworkHeld, 1, 'a held rework must be counted');
-  assert.equal(s.claimWindow.blindBlocked, true, 'holding a rework blocks blind claiming');
 });
 
 test('an empty held snapshot reports zero without throwing', async () => {
@@ -46,7 +45,6 @@ test('an empty held snapshot reports zero without throwing', async () => {
   const s = await buildStatus(cfg);
   assert.equal(s.claimWindow.held, 0);
   assert.equal(s.claimWindow.reworkHeld, 0);
-  assert.equal(s.claimWindow.blindBlocked, false);
 });
 
 test('a lost race is contention, not a fault', () => {

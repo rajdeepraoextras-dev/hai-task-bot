@@ -1,7 +1,7 @@
 import { loadConfig } from './lib/config.mjs';
 import { launchContext } from './lib/browser.mjs';
 import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
-import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
+import { runCheck, maybeHeartbeat } from './lib/check.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
@@ -75,23 +75,6 @@ const run = async () => {
     extraWaitMs = 0;
     try {
       if (lock.ok) await refreshClaimLock();
-      // Blind claim: ask the server directly for a task, independent of the
-      // claimable listing.
-      //
-      // The listing is served from a cache several seconds behind reality - it
-      // hands back tasks other fellows already hold, which is why every
-      // targeted attempt on 2026-09-14 lost. task.claimNextTask answers from
-      // live state instead, and at 19:00 it took a task while the board still
-      // read zero.
-      //
-      // Fired every cycle with no scheduling of its own: the endpoint's own
-      // ~60s cooldown, tracked in claim.mjs, sets the real rate, so this costs
-      // about one request a minute.
-      if (config.autoClaim.blindClaim && lock.ok) {
-        const verdict = await strikeClaim(page, config, lock.ok);
-        if (verdict === 'claimed') await log('blind claim: took a task via claimNextTask');
-      }
-
       const summary = await runCheck(page, config, lock.ok);
       hot = !!summary.hot;
       await log('poll', summary);
@@ -146,19 +129,17 @@ const run = async () => {
     // rate limit. Idle cycles keep the configured interval.
     const elapsed = Date.now() - started;
     const target = hot ? HOT_GAP_MS : config.pollIntervalSeconds * 1000;
-    // 1s polling, as configured. The old 5s floor silently overrode the config
-    // no matter what it said; the request budget in hai.mjs is the real guard
-    // against the portal's rate limit, and a 1s gap costs ~30 of the 52/min it
-    // allows. A task that appears just after a poll is already being fought
-    // over by the time we look again, so the gap IS the detection latency.
+    // The old 5s floor silently overrode the configured interval no matter what
+    // it said. The request budget in hai.mjs is the real guard against the
+    // portal's rate limit.
     const floor = hot ? 250 : 400;
     await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
   }
 };
 
-// Only run when invoked as a script. Importing this module must not start the
-// process's real work: importing watch.mjs has twice launched a second bot
-// alongside the running one.
+// Only run when invoked as a script. Importing this module must not start
+// the bot: without this guard, the module import test launched a second
+// bot alongside the running one and hung the suite for two minutes.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   run().catch(async (e) => {
     await log('watch failed', String(e?.stack || e));

@@ -432,13 +432,8 @@ async function tick(){
     ['Claimed in 24h', (cw.used ?? '—') + ' / ' + (cw.cap ?? '—') +
       (cw.atCap ? ' <span class="err">full</span>' : '')],
     ['Held right now', (cw.held ?? '—') + ' / ' + (cw.concurrentCap ?? '—') +
-      (cw.atConcurrentCap ? ' <span class="err">full</span>' : '')],
-    ['Blind claim', !d.config?.autoClaim?.blindClaim
-      ? '<span class="warn">off</span> <span class="meta">(targeted claims only)</span>'
-      : cw.blindBlocked
-        ? '<span class="err">blocked</span> <span class="meta">&mdash; submit your ' +
-          cw.reworkHeld + ' rework task' + (cw.reworkHeld === 1 ? '' : 's') + ' to re-enable</span>'
-        : '<span class="ok">on</span> <span class="meta">(claims past the stale listing)</span>'],
+      (cw.atConcurrentCap ? ' <span class="err">full</span>' : '') +
+      (cw.reworkHeld ? ' <span class="warn">(' + cw.reworkHeld + ' need fixing)</span>' : '')],
     ['Status', blocked
       ? '<span class="err">cannot claim &mdash; ' +
         (cw.atCap ? '24h allowance used' : 'holding the maximum') + '</span>'
