@@ -15,9 +15,21 @@ import { buildPrs, warmPrs, getPrPage, getLabels, putLabels } from './prs.mjs';
 const LOCK_PATH = path.join(DATA_DIR, 'claim.lock');
 const TASK_URL = (id) => `https://ai.joinhandshake.com/annotations/fellow/task/${id}/continue`;
 
+// Day boundaries in IST, not in whatever the host's timezone happens to be.
+// The fellow, the portal's drop grid and every time shown on the dashboard are
+// IST, so grouping claims by the host's local day would put a claim under the
+// wrong heading the moment the machine's timezone differed.
+const IST_TZ = 'Asia/Kolkata';
+const IST_DAY = new Intl.DateTimeFormat('en-CA', {
+  timeZone: IST_TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 function localDayKey(ms) {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  // en-CA gives YYYY-MM-DD directly, which is the key format the page expects.
+  return IST_DAY.format(new Date(ms));
 }
 
 async function tailLines(file, maxBytes = 256 * 1024, maxLines = 1500) {

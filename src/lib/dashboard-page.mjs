@@ -218,12 +218,23 @@ function upStr(sec){
   if (sec < 86400) return Math.floor(sec/3600) + 'h ' + Math.floor(sec%3600/60) + 'm';
   return Math.floor(sec/86400) + 'd ' + Math.floor(sec%86400/3600) + 'h';
 }
-const fmtTime = (v) => { const d = new Date(v); return isNaN(d) ? String(v) : d.toLocaleString(undefined,
-  {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}); };
-const fmtShort = (v) => { const d = new Date(v); return isNaN(d) ? '' : d.toLocaleTimeString(undefined,
-  {hour:'2-digit',minute:'2-digit',second:'2-digit'}); };
-const dayLabel = (s) => { const d = new Date(s + 'T12:00:00'); return isNaN(d) ? s :
-  d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'}); };
+// Every timestamp on this page is IST, pinned explicitly rather than left to
+// the viewer's locale: the bot, the portal's drop grid and the fellow all work
+// in IST, so a phone in another timezone would otherwise show times that do not
+// line up with anything the user can act on.
+const IST = 'Asia/Kolkata';
+const fmtTime = (v) => { const d = new Date(v); return isNaN(d) ? String(v) : d.toLocaleString('en-GB',
+  {timeZone:IST,month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}); };
+const fmtShort = (v) => { const d = new Date(v); return isNaN(d) ? '' : d.toLocaleTimeString('en-GB',
+  {timeZone:IST,hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}); };
+// Clock time only, for "happens at" values like the next drop or the next slot.
+const fmtClock = (v) => { const d = new Date(v); return isNaN(d) ? '—' : d.toLocaleTimeString('en-GB',
+  {timeZone:IST,hour:'2-digit',minute:'2-digit',hour12:false}) + ' IST'; };
+const fmtClockSec = (v) => { const d = new Date(v); return isNaN(d) ? '—' : d.toLocaleTimeString('en-GB',
+  {timeZone:IST,hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}) + ' IST'; };
+const dayLabel = (s) => { const d = new Date(s + 'T12:00:00Z'); return isNaN(d) ? s :
+  d.toLocaleDateString('en-GB',{timeZone:IST,weekday:'short',month:'short',day:'numeric'}); };
+const nowIst = () => new Date().toLocaleTimeString('en-GB',{timeZone:IST,hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 
 // CI cell helpers -------------------------------------------------------
 function prCell(t){
@@ -275,7 +286,7 @@ async function tick(){
   const stale = d.lastPollAgoSec != null && d.lastPollAgoSec > Math.max(30, (d.config.pollIntervalSeconds||90)*4);
   $('pill').className = 'pill ' + (d.alive ? 'live' : stale ? 'warn' : 'dead');
   $('pilltxt').textContent = d.alive ? 'running' : stale ? 'stale' : 'down';
-  $('clock').textContent = 'up ' + upStr(d.uptimeSec) + ' · polled ' + agoStr(d.lastPollAgoSec);
+  $('clock').textContent = nowIst() + ' IST · up ' + upStr(d.uptimeSec) + ' · polled ' + agoStr(d.lastPollAgoSec);
 
   // on/off switch
   const paused = !!(d.pause && d.pause.paused);
@@ -337,7 +348,10 @@ async function tick(){
     ['Availability windows (24h)', av.windows24h ?? 0],
     ['Portal had work (24h)', (av.uptimePct24h ?? 0) + '%'],
     ['Last check', agoStr(proj.lastCheckedAgoSec)],
-    ['Last claim verdict', proj.lastClaimVerdict ? esc(proj.lastClaimVerdict.verdict) + ' &middot; ' + agoStr(Math.round((d.now-proj.lastClaimVerdict.at)/1000)) : '—'],
+    ['Last claim verdict', proj.lastClaimVerdict
+      ? esc(proj.lastClaimVerdict.verdict) + ' &middot; ' + fmtClockSec(proj.lastClaimVerdict.at) +
+        ' <span class="meta">(' + agoStr(Math.round((d.now-proj.lastClaimVerdict.at)/1000)) + ')</span>'
+      : '—'],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('') + '</dl>';
 
   const w = av.windows || [];
@@ -418,7 +432,9 @@ async function tick(){
     ['Status', cw.atCap
       ? '<span class="err">AT CAP &mdash; claims cannot succeed</span>'
       : '<span class="ok">slots free</span>'],
-    ['Next slot', cw.atCap ? 'in ' + capHrs(cw.nextSlotInSec) : 'available now'],
+    ['Next slot', cw.atCap
+      ? fmtClockSec(cw.nextSlotAt) + ' <span class="meta">(in ' + capHrs(cw.nextSlotInSec) + ')</span>'
+      : 'available now'],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
 
   // drop schedule — the grid the bot aims its request budget at
@@ -430,7 +446,10 @@ async function tick(){
     ['Period', sc.periodMin != null ? 'every ' + sc.periodMin + ' min' : '&mdash;'],
     ['Drop at', sc.phaseSec != null ? '+' + sc.phaseSec + 's past the boundary' : '&mdash;'],
     ['Jitter', sc.spreadSec != null ? '&plusmn;' + sc.spreadSec + 's' : '&mdash;'],
-    ['Next drop', sc.nextDropInSec != null ? 'in ' + sc.nextDropInSec + 's' : '&mdash;'],
+    ['Next drop', sc.nextDropAt != null
+      ? fmtClockSec(sc.nextDropAt) + ' <span class="meta">(in ' + sc.nextDropInSec + 's)</span>'
+      : '&mdash;'],
+    ['Drops at', sc.periodMin != null ? 'every ' + sc.periodMin + ' min, +' + sc.phaseSec + 's past the mark' : '&mdash;'],
     ['Arrivals seen', (sc.samples ?? 0) + (sc.inliers != null ? ' (' + sc.inliers + ' on-grid)' : '')],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
 
@@ -450,6 +469,7 @@ async function tick(){
 
   $('foot').textContent =
     'log ' + (d.logSizeBytes != null ? (d.logSizeBytes/1048576).toFixed(1) + ' MB' : '?') +
+    '  ·  started ' + (d.startedAt ? fmtTime(d.startedAt) : '?') + ' IST' +
     '  ·  heartbeat ' + agoStr(d.lastHeartbeatAt ? Math.round((d.now - d.lastHeartbeatAt)/1000) : null) +
     '  ·  refreshes every 4s';
 }

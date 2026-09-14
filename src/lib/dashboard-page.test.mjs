@@ -55,3 +55,17 @@ test('the page still wires up the pieces the bot depends on', () => {
     assert.ok(PAGE.includes(path), `page never calls ${path}`);
   }
 });
+
+test('every timestamp helper is pinned to IST, not the viewer locale', () => {
+  // A phone in another timezone must still show the times the bot and the
+  // portal actually operate in, so none of these may fall back to the default
+  // locale/zone.
+  // Each helper body contains its own semicolons, so match through to the
+  // closing "};" rather than stopping at the first one.
+  const helpers = PAGE.match(/const fmt\w+ = \(v\) => \{[\s\S]*?\};/g) || [];
+  assert.ok(helpers.length >= 3, `expected the time helpers, found ${helpers.length}`);
+  for (const h of helpers) {
+    assert.match(h, /timeZone:\s*IST/, `helper is not pinned to IST: ${h.slice(0, 90)}`);
+    assert.doesNotMatch(h, /toLocale\w*\(undefined/, `helper uses the viewer locale: ${h.slice(0, 90)}`);
+  }
+});
