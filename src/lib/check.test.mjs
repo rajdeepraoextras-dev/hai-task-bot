@@ -468,7 +468,24 @@ test('race: a 409 moves on to the next task instead of wasting the whole cycle',
   const s = await runCheck(page, config(), true);
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
   assert.ok(targetedClaims.length >= 3, 'tried several different tasks in one cycle');
-  assert.equal(new Set(targetedClaims).size, 3, 'and they were three DIFFERENT tasks');
+  assert.equal(new Set(targetedClaims).size, targetedClaims.length, 'never re-attempts the same task');
+  // It no longer stops at the first win: with free slots and a full board,
+  // filling them is the whole point of the day's allowance. Still bounded by
+  // the per-cycle attempt budget.
+  assert.ok(targetedClaims.length <= 12, 'bounded by the per-cycle budget (got ' + targetedClaims.length + ')');
+});
+
+test('race: never wins more tasks than there is room to keep', async () => {
+  // The ceiling that matters. Each claimed task carries a completion deadline,
+  // so winning past the configured room would hand the user work they are not
+  // allowed to hold and cannot finish.
+  const { page } = racePage({ winOnAttempt: 1, ids: MANY }); // every attempt wins
+  await runCheck(page, config({ maxConcurrentClaimed: 2 }), true);
+  const persisted = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  assert.ok(
+    persisted.claimLog.length <= 2,
+    'claimed ' + persisted.claimLog.length + ' with room for 2',
+  );
 });
 
 test('race: losing every attempt reports lost-race, claims nothing, sends no alarm', async () => {

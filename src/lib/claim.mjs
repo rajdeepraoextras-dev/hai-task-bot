@@ -355,6 +355,10 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         0,
         Math.min(ac.maxConcurrentClaimed - before.held, ac.maxClaimsPerDay - today),
       );
+      // Width stays bounded by `room`. Firing more attempts than there are free
+      // slots would win tasks the account is not allowed to keep, and each
+      // carries a completion deadline - not a trade worth making on the
+      // unverified assumption that the portal rejects the excess.
       const width = Math.max(1, Math.min(room, MAX_CLAIM_ATTEMPTS));
       const pool = shuffled(targets);
       const all = [];
@@ -376,7 +380,11 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
           ),
         );
         all.push(...results);
-        if (results.some((r) => r.serverConfirmed && !lostTheRace(r))) break; // won one, stop
+        // Stop once we have taken everything we are allowed to keep, rather
+        // than at the first win: with several free slots and a full board,
+        // one volley can and should land more than one task.
+        const wonSoFar = all.filter((r) => r.serverConfirmed && !lostTheRace(r)).length;
+        if (wonSoFar >= Math.max(1, room)) break;
       }
 
       wins = all.filter((r) => r.serverConfirmed && !lostTheRace(r));
