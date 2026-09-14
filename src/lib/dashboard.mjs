@@ -61,6 +61,11 @@ export function classify(rest) {
   // error rule, because a lost-race line mentions any stray "server error(s)"
   // it saw and would otherwise be counted as a failure on the health panel.
   if (/^autoclaim: (lost|\d+ volley)|race\(s\)/i.test(rest)) return 'blocked';
+  // Claim diagnostics quote the server's JSON verbatim, which contains an
+  // "error" key even when the outcome is an ordinary lost race. They were
+  // being counted as bot failures, inflating the error tally and hiding real
+  // ones behind noise.
+  if (/^autoclaim: (sample response|volley won nothing)/i.test(rest)) return 'blocked';
   if (/error|failed|crash|could not|unreadable|stuck|EPERM/i.test(rest)) return 'error';
   if (/^autoclaim: claimed|auto-claimed/i.test(rest)) return 'claim';
   if (/already-held|re-affirmed|needs attention|flagged for rework/i.test(rest)) return 'held';
