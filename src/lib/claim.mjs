@@ -21,6 +21,39 @@ const MAX_CLAIM_ATTEMPTS = 6;
 // already fetched usually holds more. Trying the next batch costs only claim
 // requests -- no second list call -- so it is the cheapest extra shot available.
 const MAX_ATTEMPTS_PER_CYCLE = 12;
+/**
+ * How long a task that the server says belongs to someone else stays on the
+ * do-not-retry list.
+ *
+ * The claimable listing is served from a cache that keeps offering tasks after
+ * they are taken: task 39f9a77f was attempted eight times across four windows,
+ * failing every time with the same "already has an active claim by profile
+ * 1bb133bc". With only a handful of ids listed, re-fighting the dead ones burns
+ * the entire per-cycle attempt budget on tasks that cannot be won.
+ *
+ * Bounded rather than permanent because a claim can be released, putting the
+ * task genuinely back in play.
+ */
+const DEAD_TASK_TTL_MS = 10 * 60 * 1000;
+const MAX_DEAD_TASKS = 400;
+
+/** Task ids the server has told us belong to another fellow, with expiries. */
+function pruneDead(state, now) {
+  const dead = state.deadTasks && typeof state.deadTasks === 'object' ? state.deadTasks : {};
+  const live = {};
+  for (const [id, until] of Object.entries(dead)) {
+    if (Number(until) > now) live[id] = Number(until);
+  }
+  // Keep the map bounded even if the portal lists thousands over a long run.
+  const entries = Object.entries(live).sort((a, b) => b[1] - a[1]).slice(0, MAX_DEAD_TASKS);
+  state.deadTasks = Object.fromEntries(entries);
+  return state.deadTasks;
+}
+
+/** The 409 that means someone else holds it — as opposed to any other conflict. */
+function claimedByAnother(res) {
+  return res.status === 409 && /already has an active claim/i.test(String(res.error || ''));
+}
 
 /** Another fellow claimed this task between our poll and our claim. Try the next one. */
 function lostTheRace(res) {
@@ -218,9 +251,21 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   // flagged for rework it answers every call with that task instead of reaching
   // the open queue — which is how 50 available tasks produced 310 "re-affirmed
   // existing task" responses and zero claims.
-  const targets = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
+  const dead = pruneDead(state, now.getTime());
+  const listed = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
     (id) => isTaskId(id) && !beforeIds.has(id),
   );
+  // Skip ids the server has already told us belong to someone else. The cached
+  // listing keeps offering them, and every attempt spent on one is an attempt
+  // not spent on a task that could actually be won.
+  const targets = listed.filter((id) => !dead[id]);
+  if (listed.length && !targets.length) {
+    log(
+      `autoclaim: all ${listed.length} listed task(s) on ${project.name} are known to be claimed ` +
+        `by other fellows — not spending attempts on them`,
+    );
+    return 'no-claim:all-listed-are-dead';
+  }
   let claimerId = null;
   if (targets.length) {
     try {
@@ -314,6 +359,16 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       // matter how fast or how many tasks are on the board. Without the raw
       // text the two are indistinguishable, and 48 available tasks producing
       // twelve straight losses is far more consistent with the second.
+      // Remember what the server said is taken, so the next cycle aims
+      // elsewhere instead of re-fighting the same cached ids.
+      const nowMs = now.getTime();
+      for (const r of all) {
+        if (claimedByAnother(r) && isTaskId(r.claimedId)) {
+          state.deadTasks[r.claimedId] = nowMs + DEAD_TASK_TTL_MS;
+        }
+      }
+      pruneDead(state, nowMs);
+
       if (!wins.length && all.length) {
         const seen = new Map();
         for (const r of all) {

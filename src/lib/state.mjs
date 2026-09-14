@@ -12,6 +12,7 @@ function empty() {
     claims: {}, // per-project: { lastBlockedNotifyAt }
     claimLog: [], // GLOBAL: ISO timestamps of confirmed auto-claims, all projects
     dropLog: [], // GLOBAL: epoch ms of observed batch arrivals, for schedule inference
+    deadTasks: {}, // taskId -> epoch ms until which it is known claimed by another fellow
     lastClaimAttemptAt: 0, // GLOBAL: epoch ms of the last claim attempt (incl. failed / dry-run)
     lastSessionAlertAt: 0,
     lastHeartbeatAt: 0,
@@ -35,6 +36,7 @@ function merge(parsed) {
     claims: parsed.claims && typeof parsed.claims === 'object' ? { ...parsed.claims } : {},
     claimLog: Array.isArray(parsed.claimLog) ? parsed.claimLog : [],
     dropLog: Array.isArray(parsed.dropLog) ? parsed.dropLog.filter((n) => Number.isFinite(n)) : [],
+    deadTasks: parsed.deadTasks && typeof parsed.deadTasks === 'object' && !Array.isArray(parsed.deadTasks) ? { ...parsed.deadTasks } : {},
     lastClaimAttemptAt: Number(parsed.lastClaimAttemptAt) || 0,
     loadFailed: false,
   };

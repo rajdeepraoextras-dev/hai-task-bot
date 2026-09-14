@@ -369,3 +369,100 @@ test('spacing is global: a second project cannot claim right after the first in 
   assert.match(r, /^spacing/);
   assert.equal(s.claimLog.length, 1, 'only the first project claimed');
 });
+
+// Real UUIDs: isTaskId rejects anything that is not one, so a placeholder like
+// "T1" would be filtered out before any claim was attempted.
+const T1 = '39f9a77f-ee48-4a21-a8cf-8ccd58c1ee0f';
+const T2 = '9e8736f2-da0e-4fbf-a75f-781ac0cccf87';
+
+/**
+ * Page stub that supports TARGETED claims (task.claimTask), which the shared
+ * fakePage above does not: it only answers claimNextTask.
+ */
+function targetedPage({ held = 0, heldIds = [], attempted = [], reply }) {
+  return {
+    async evaluate(fn, arg) {
+      const src = fn.toString();
+      if (src.includes('?.profile?.id')) return 'me';
+      if (src.includes('listClaimedTasksForFellow')) {
+        return { status: 200, activeCount: held, activeIds: heldIds, reworkIds: [], tasks: [], raw: undefined };
+      }
+      if (src.includes('task.claimTask')) {
+        const id = arg?.taskId;
+        attempted.push(id);
+        return (
+          reply || {
+            status: 409,
+            ok: false,
+            serverConfirmed: false,
+            claimedId: id,
+            claimedTaskStatus: null,
+            link: null,
+            error: `Task ${id} already has an active claim by profile someone-else`,
+            raw: '{}',
+          }
+        );
+      }
+      throw new Error('unexpected evaluate: ' + src.slice(0, 60));
+    },
+  };
+}
+
+test('a task the server says belongs to someone else is not attempted again', async () => {
+  // Task 39f9a77f was attempted eight times across four windows, failing every
+  // time with the same "already has an active claim by profile 1bb133bc",
+  // because the cached listing kept offering it after it was taken. Attempts
+  // spent re-fighting dead ids are attempts not spent on winnable tasks.
+  const attempted = [];
+  const state = freshState();
+  const args = {
+    page: targetedPage({ attempted }),
+    config: cfg({ minSecondsBetweenClaims: 0 }),
+    project,
+    state,
+    allProjectIds: ALL,
+    locked: true,
+    claimableTaskIds: [T1],
+  };
+
+  await maybeAutoClaim(args);
+  assert.deepEqual(attempted, [T1], 'the first attempt should happen');
+  assert.ok(state.deadTasks?.[T1] > Date.now(), 'T1 should be remembered as taken');
+
+  const verdict = await maybeAutoClaim(args);
+  assert.deepEqual(attempted, [T1], 'must not re-attempt a task known to be taken');
+  assert.match(verdict, /all-listed-are-dead/);
+});
+
+test('the dead list expires, so a released task becomes claimable again', async () => {
+  const attempted = [];
+  const state = freshState();
+  state.deadTasks = { [T1]: Date.now() - 1000 }; // expired
+  await maybeAutoClaim({
+    page: targetedPage({ attempted }),
+    config: cfg({ minSecondsBetweenClaims: 0 }),
+    project,
+    state,
+    allProjectIds: ALL,
+    locked: true,
+    claimableTaskIds: [T1],
+  });
+  assert.deepEqual(attempted, [T1], 'an expired entry must not block the task forever');
+});
+
+test('dead ids are skipped but live ones in the same listing are still tried', async () => {
+  const attempted = [];
+  const state = freshState();
+  state.deadTasks = { [T1]: Date.now() + 60_000 };
+  await maybeAutoClaim({
+    page: targetedPage({ attempted }),
+    config: cfg({ minSecondsBetweenClaims: 0 }),
+    project,
+    state,
+    allProjectIds: ALL,
+    locked: true,
+    claimableTaskIds: [T1, T2],
+  });
+  assert.ok(!attempted.includes(T1), 'the known-dead id should be skipped');
+  assert.ok(attempted.includes(T2), 'the untried id should still be attempted');
+});
