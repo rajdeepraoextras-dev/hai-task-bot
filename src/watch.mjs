@@ -7,6 +7,7 @@ import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
 import { pollGapMs, describeSchedule, msToNearestDrop } from './lib/schedule.mjs';
+import { pathToFileURL } from 'node:url';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -229,7 +230,12 @@ const run = async () => {
   }
 };
 
-run().catch(async (e) => {
-  await log('watch failed', String(e?.stack || e));
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs once launched a second bot, and
+// importing skip-task.mjs killed the test runner via its usage/exit path.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch(async (e) => {
+    await log('watch failed', String(e?.stack || e));
+    process.exit(1);
+  });
+}

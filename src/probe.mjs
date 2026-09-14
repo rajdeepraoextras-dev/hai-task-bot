@@ -4,6 +4,7 @@
 // "No procedure found" — so GETs alone map the whole surface safely.
 import { chromium } from 'playwright';
 import fs from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = 'C:\\Users\\resod\\hai-task-bot';
 const TRPC = 'https://ai.joinhandshake.com/api/trpc';
@@ -120,7 +121,12 @@ const run = async () => {
   await ctx.close();
 };
 
-run().catch((e) => {
-  console.error('PROBE FAILED', e);
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs once launched a second bot, and
+// importing skip-task.mjs killed the test runner via its usage/exit path.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch((e) => {
+    console.error('PROBE FAILED', e);
+    process.exit(1);
+  });
+}

@@ -12,18 +12,22 @@
 //
 // Reads the held list before and after so the effect is verified, not assumed.
 import { chromium } from 'playwright';
+import { pathToFileURL } from 'node:url';
 
 const ROOT = 'C:\\Users\\resod\\hai-task-bot';
 const TRPC = 'https://ai.joinhandshake.com/api/trpc';
 const PROJECT = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
 
-const taskId = process.argv[2];
-if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(taskId))) {
-  console.error('usage: node src/skip-task.mjs <task-uuid>');
-  process.exit(1);
-}
+const TASK_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const run = async () => {
+  // Validated inside run(), not at module scope: a top-level exit fires on mere
+  // import, which took the test runner down with it.
+  const taskId = process.argv[2];
+  if (!TASK_ID_RE.test(String(taskId))) {
+    console.error('usage: node src/skip-task.mjs <task-uuid>');
+    process.exit(1);
+  }
   const ctx = await chromium.launchPersistentContext(`${ROOT}\\data\\user-data-dir`, { headless: true });
   const page = ctx.pages()[0] || (await ctx.newPage());
   await page.goto(`https://ai.joinhandshake.com/fellow/${PROJECT}/tasks`, {
@@ -103,7 +107,12 @@ const run = async () => {
   await ctx.close();
 };
 
-run().catch((e) => {
-  console.error('skip failed', e);
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs once launched a second bot, and
+// importing skip-task.mjs killed the test runner via its usage/exit path.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch((e) => {
+    console.error('skip failed', e);
+    process.exit(1);
+  });
+}

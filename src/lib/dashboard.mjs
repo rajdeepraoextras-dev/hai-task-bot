@@ -164,11 +164,11 @@ export async function buildStatus(config) {
     // is the number that decides whether a claim can succeed at all.
     const inWindow = claimLog.filter((i) => now - Date.parse(i) < CLAIM_WINDOW_MS).length;
     const freesAt = nextSlotFreesAt(claimLog, new Date(now));
-    const cap = out.config?.autoClaim?.maxClaimsPerDay ?? null;
+    const claimCap = out.config?.autoClaim?.maxClaimsPerDay ?? null;
     out.claimWindow = {
       used: inWindow,
-      cap,
-      atCap: cap != null && inWindow >= cap,
+      cap: claimCap,
+      atCap: claimCap != null && inWindow >= claimCap,
       nextSlotAt: freesAt,
       nextSlotInSec: freesAt ? Math.max(0, Math.round((freesAt - now) / 1000)) : null,
     };

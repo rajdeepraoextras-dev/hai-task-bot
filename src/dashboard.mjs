@@ -3,6 +3,7 @@
 import { loadConfig } from './lib/config.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { log } from './lib/log.mjs';
+import { pathToFileURL } from 'node:url';
 
 const run = async () => {
   let config = null;
@@ -22,7 +23,12 @@ const run = async () => {
   process.on('SIGTERM', () => process.exit(0));
 };
 
-run().catch(async (e) => {
-  await log('dashboard failed', String(e?.stack || e));
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs once launched a second bot, and
+// importing skip-task.mjs killed the test runner via its usage/exit path.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch(async (e) => {
+    await log('dashboard failed', String(e?.stack || e));
+    process.exit(1);
+  });
+}

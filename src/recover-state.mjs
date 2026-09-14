@@ -13,6 +13,7 @@
 // next cycle.
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { STATE_PATH, LOG_PATH } from './lib/paths.mjs';
+import { pathToFileURL } from 'node:url';
 
 const LINE = /^\[([^\]]+)\]\s+(.*)$/;
 
@@ -69,7 +70,12 @@ const run = async () => {
   for (const [d, list] of Object.entries(byDay).sort()) console.log(`  ${d}  ${list.length}`);
 };
 
-run().catch((e) => {
-  console.error('recovery failed', e);
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs once launched a second bot, and
+// importing skip-task.mjs killed the test runner via its usage/exit path.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch((e) => {
+    console.error('recovery failed', e);
+    process.exit(1);
+  });
+}

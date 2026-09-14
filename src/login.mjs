@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { USER_DATA_DIR, CONFIG_PATH } from './lib/paths.mjs';
 import { launchContext } from './lib/browser.mjs';
 import { openPortal, isAuthenticated } from './lib/hai.mjs';
+import { pathToFileURL } from 'node:url';
 
 async function readChannel() {
   try {
@@ -45,7 +46,12 @@ const run = async () => {
   process.exit(ok ? 0 : 1);
 };
 
-run().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+// Only run when invoked as a script. Importing this module must not start the
+// process's real work: importing watch.mjs once launched a second bot, and
+// importing skip-task.mjs killed the test runner via its usage/exit path.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  run().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
