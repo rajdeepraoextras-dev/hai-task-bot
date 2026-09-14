@@ -193,7 +193,17 @@ export async function buildStatus(config) {
       (n, p) => n + (Number(p?.held?.count) || 0),
       0,
     );
+    // Holding a rework task blocks the blind-claim path: claimNextTask would
+    // just re-offer the task already held. Reworks pay the same as fresh work,
+    // so submitting one promptly is worth real claims, and that is only
+    // actionable if it is visible.
+    const reworkHeld = Object.values(out.projects || {}).reduce(
+      (n, p) => n + ((p?.held?.reworkIds || []).length || 0),
+      0,
+    );
     out.claimWindow = {
+      reworkHeld,
+      blindBlocked: reworkHeld > 0,
       used: inWindow,
       cap: claimCap,
       atCap: claimCap != null && inWindow >= claimCap,
