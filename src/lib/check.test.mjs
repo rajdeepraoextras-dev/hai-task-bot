@@ -834,8 +834,12 @@ test('strikeClaim refuses to fire while a rework task is held', async () => {
   };
 
   const verdict = await strikeClaim(page, config(), true);
+  // The guard lives in maybeAutoClaim, so the mutation is never sent. The
+  // verdict surfaces as a retryable miss rather than a standing refusal,
+  // because a rework task can be submitted mid-window and the guard costs no
+  // request to re-run.
   assert.equal(claimNextCalls, 0, 'must not call claimNextTask while holding rework');
-  assert.match(verdict, /rework/);
+  assert.equal(isStandingRefusal(verdict), false, 'must stay retryable');
 });
 
 test('strikeClaim fires claimNextTask when nothing is held for rework', async () => {
@@ -896,12 +900,23 @@ test('an empty queue leaves the rest of the strike window available', () => {
   assert.equal(isStandingRefusal('lost-race'), false);
 });
 
-test('conditions that cannot change before the next drop do end the window', () => {
-  assert.equal(isStandingRefusal('no-claim:rework-would-trap'), true);
-  assert.equal(isStandingRefusal('no-claim:all-listed-are-dead'), true);
-  assert.equal(isStandingRefusal('blocked: holding 10/10'), true);
+test('only states a human must change end the window', () => {
   assert.equal(isStandingRefusal('paused'), true);
   assert.equal(isStandingRefusal('disabled'), true);
+  assert.equal(isStandingRefusal('not-configured'), true);
+  assert.equal(isStandingRefusal('dry-run'), true);
+  assert.equal(isStandingRefusal('state-unreadable'), true);
+});
+
+test('a cap that can expire mid-window does NOT end the window', () => {
+  // The 12:30 loss: the strike ran three seconds before the 24h cap expired,
+  // and treating "next slot in 0.0h" as final switched striking off. The slot
+  // then freed, two tasks landed, and only the slow path was left to lose them.
+  // These guards cost no request, so retrying them is free.
+  assert.equal(isStandingRefusal('blocked: 24h cap 10/10, next slot in 0.0h'), false);
+  assert.equal(isStandingRefusal('blocked: holding 10/10'), false);
+  assert.equal(isStandingRefusal('no-claim:rework-would-trap'), false);
+  assert.equal(isStandingRefusal('no-claim:all-listed-are-dead'), false);
 });
 
 test('an unrecognised verdict retries rather than disabling the fast path', () => {

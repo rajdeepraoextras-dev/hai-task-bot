@@ -442,16 +442,23 @@ export async function strikeClaim(page, config, locked = false) {
 }
 
 /**
- * Conditions that will not change before the next drop, so there is no point
- * spending further strikes on this window. Deliberately an allowlist: an
- * unrecognised verdict retries (bounded by the caller's per-window budget)
- * rather than silently disabling the fast path, which is how "no task
- * available" once switched striking off four seconds before the batch landed.
+ * Conditions that cannot change within a drop window, so further strikes are
+ * pointless. Deliberately tiny.
+ *
+ * Everything else retries, because the guards that produce the other verdicts -
+ * the 24h cap, the concurrent cap, the rework trap - are local checks that
+ * spend no request at all, so re-running them costs nothing and the moment one
+ * clears the next strike fires. Treating them as permanent is what broke the
+ * 12:30 window: the strike ran three seconds before the 24h cap expired, read
+ * "blocked: 24h cap, next slot in 0.0h" as final, and switched striking off -
+ * so when the slot freed and two tasks landed a second later, only the slow
+ * list path was left, and it lost both.
+ *
+ * The remaining entries are states a human has to change (pause, config) or a
+ * broken ledger, none of which resolve on their own mid-window.
  */
 export function isStandingRefusal(verdict) {
-  return /^(no-claim:rework-would-trap|no-claim:all-listed-are-dead|blocked:|paused|disabled|not-configured|dry-run|state-unreadable)/.test(
-    String(verdict || ''),
-  );
+  return /^(paused|disabled|not-configured|dry-run|state-unreadable)/.test(String(verdict || ''));
 }
 
 /** Invalidate the warm snapshot so the next poll re-reads what we now hold. */
