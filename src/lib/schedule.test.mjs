@@ -273,3 +273,24 @@ test('the strike window opens before the predicted drop, not after it', () => {
     assert.equal(g.tier, 'strike', `a drop ${early / 1000}s early must still be in strike`);
   }
 });
+
+test('a window id keyed on the nearest drop is stable across the drop instant', () => {
+  // The strike window spans the drop, so anything keyed on the NEXT drop rolls
+  // over mid-window and re-arms a budget that was meant to be spent. Seen live
+  // at 08:10: strike 1/12, then strike 1/12 again, then strike 2/12.
+  const s = { locked: true, periodMs: 600_000, phaseMs: 10_000 };
+  const drop = T('2026-09-14T08:10:10Z');
+  const idAt = (ms) => Math.round((ms + msToNearestDrop(s, ms)) / 1000);
+
+  const before = idAt(drop - 2000);
+  const atDrop = idAt(drop);
+  const after = idAt(drop + 5000);
+  assert.equal(before, atDrop, 'id must not change as the drop arrives');
+  assert.equal(atDrop, after, 'id must not change once the drop has passed');
+
+  // ...but it must still differ for the following window.
+  assert.notEqual(idAt(drop + s.periodMs), atDrop);
+
+  // The old keying (next drop) is what broke: it changes across the instant.
+  assert.notEqual(nextDropAt(s, drop - 2000), nextDropAt(s, drop + 5000));
+});

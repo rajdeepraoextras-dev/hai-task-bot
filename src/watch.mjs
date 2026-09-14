@@ -6,7 +6,7 @@ import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
-import { pollGapMs, describeSchedule, nextDropAt } from './lib/schedule.mjs';
+import { pollGapMs, describeSchedule, msToNearestDrop } from './lib/schedule.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -105,7 +105,14 @@ const run = async () => {
       if (lock.ok) await refreshClaimLock();
 
       // Reset the strike budget when a new predicted drop comes into view.
-      const windowId = nextDropAt(schedule, Date.now());
+      //
+      // Keyed on the NEAREST drop, not the next one. The strike window spans
+      // the drop instant, and nextDropAt rolls forward the moment it passes —
+      // which silently re-armed the budget mid-window and let a window that had
+      // already refused start firing again (seen live at 08:10: strike 1, then
+      // strike 1 again, then strike 2).
+      const toNearest = msToNearestDrop(schedule, Date.now());
+      const windowId = toNearest === null ? null : Math.round((Date.now() + toNearest) / 1000);
       if (windowId !== strikeWindowId) {
         strikeWindowId = windowId;
         strikes = 0;
