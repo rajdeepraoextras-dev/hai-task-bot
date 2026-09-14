@@ -21,10 +21,15 @@ const LOCKED_IDLE_GAP_MS = 10_000;
 // toward the target gap instead of being added to it, but never zero — a busy
 // loop would burn the request budget in seconds.
 const ARMED_FLOOR_MS = 90;
-// Speculative claims allowed per drop window. Bounded so a portal that simply
-// has nothing to give cannot be hammered for the whole window, and so a bad
-// window costs a known number of requests rather than an open-ended one.
-const MAX_STRIKES_PER_WINDOW = 12;
+// Speculative claims allowed per drop window.
+//
+// task.claimNextTask enforces a cooldown of roughly a minute and says so
+// outright ("Please wait 52 seconds before checking for tasks again"), so a
+// window gets one useful call, not twelve. Firing more produced 106 refusals in
+// a day and kept the endpoint locked out. Two is allowed only so a call thrown
+// away by a transient fault does not waste the whole window; the cooldown
+// recorded in state is what actually gates it.
+const MAX_STRIKES_PER_WINDOW = 2;
 
 const run = async () => {
   const config = await loadConfig();

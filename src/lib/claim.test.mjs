@@ -499,3 +499,38 @@ test('nextSlotFreesAt reports when the oldest live claim ages out', async () => 
   assert.equal(new Date(nextSlotFreesAt(log, now)).toISOString(), '2026-09-14T12:30:00.000Z');
   assert.equal(nextSlotFreesAt([], now), null);
 });
+
+test('the claimNextTask cooldown is parsed from the portal\'s own words', async () => {
+  const { cooldownMsFrom } = await import('./claim.mjs');
+  // The shape actually seen: a sentence, no Retry-After field.
+  assert.equal(cooldownMsFrom({ error: 'Please wait 52 seconds before checking for tasks again.' }), 52_000);
+  assert.equal(cooldownMsFrom({ raw: '{"message":"Please wait 7 seconds before checking for tasks again."}' }), 7_000);
+  // The documented field wins when present.
+  assert.equal(cooldownMsFrom({ retryAfterSeconds: 30 }), 30_000);
+  // Unknown shape still yields a sane hold rather than hammering.
+  assert.equal(cooldownMsFrom({ error: 'slow down' }), 60_000);
+  // Never holds off absurdly long on a malformed value.
+  assert.equal(cooldownMsFrom({ retryAfterSeconds: 99999 }), 300_000);
+});
+
+test('a rate-limited claim holds off instead of retrying, and raises no alarm', async () => {
+  const state = freshState();
+  const page = fakePage({
+    counts: [0, 0],
+    claimResult: {
+      status: 429, ok: false, serverConfirmed: false, claimedId: null, error: null,
+      raw: '[{"error":{"json":{"message":"Please wait 52 seconds before checking for tasks again.","code":-32029}}}]',
+    },
+  });
+  const args = { page, config: cfg({ minSecondsBetweenClaims: 0 }), project, state, allProjectIds: ALL, locked: true };
+
+  const first = await maybeAutoClaim(args);
+  assert.match(first, /^retry:429/, 'a rate limit is the portal pacing us, not a failure');
+  assert.ok(state.claimNextOkAt > Date.now() + 40_000, 'the wait it asked for should be recorded');
+
+  // The next attempt must spend no request at all.
+  const before = page._claimCalls.count;
+  const second = await maybeAutoClaim(args);
+  assert.match(second, /^cooldown:/, `expected a cooldown skip, got "${second}"`);
+  assert.equal(page._claimCalls.count, before, 'must not call the endpoint while it is cooling down');
+});

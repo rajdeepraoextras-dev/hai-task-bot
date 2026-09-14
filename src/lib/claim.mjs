@@ -35,6 +35,27 @@ const MAX_ATTEMPTS_PER_CYCLE = 12;
  * task genuinely back in play.
  */
 const DEAD_TASK_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * task.claimNextTask enforces its own cooldown, and says so in plain words:
+ * "Please wait 52 seconds before checking for tasks again." It can be called
+ * about once a minute. Firing it repeatedly inside a drop window does not just
+ * waste requests - every repeat is refused, and 106 refusals were logged in one
+ * day while the path was treated as freely retryable.
+ *
+ * The cooldown is therefore tracked and respected: one well-aimed call per
+ * window beats twelve that the server throws away.
+ */
+const CLAIM_NEXT_COOLDOWN_FALLBACK_MS = 60 * 1000;
+
+/** Parse the wait the portal asks for, from either shape it uses. */
+export function cooldownMsFrom(res) {
+  const explicit = Number(res?.retryAfterSeconds) || 0;
+  if (explicit > 0) return Math.min(300, explicit) * 1000;
+  const m = /wait\s+(\d+)\s+seconds?/i.exec(String(res?.error || res?.raw || ''));
+  if (m) return Math.min(300, Number(m[1])) * 1000;
+  return CLAIM_NEXT_COOLDOWN_FALLBACK_MS;
+}
 const MAX_DEAD_TASKS = 400;
 
 /** Task ids the server has told us belong to another fellow, with expiries. */
@@ -317,6 +338,12 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   // the fallback has to refuse outright, or it burns the whole drop window
   // re-claiming something already held.
   if (!targeted) {
+    // The server's own cooldown on this endpoint. Calling inside it is refused
+    // and achieves nothing, so spend no request at all.
+    const okAt = Number(state.claimNextOkAt) || 0;
+    if (now.getTime() < okAt) {
+      return `cooldown:${Math.ceil((okAt - now.getTime()) / 1000)}s`;
+    }
     const rework = before.perProject[project.id]?.reworkIds || [];
     if (rework.length) {
       log(
@@ -543,6 +570,17 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         (errCount ? ` (plus ${errCount} server error(s))` : ''),
     );
     return 'lost-race';
+  }
+
+  // A rate limit is the portal pacing us, not a fault. It carries the wait it
+  // wants; record it so the next attempt holds off instead of being refused,
+  // and never alarm on it - four of these landed in a single window.
+  if (res.status === 429) {
+    const waitMs = cooldownMsFrom(res);
+    state.claimNextOkAt = now.getTime() + waitMs;
+    await saveState(state).catch(() => {});
+    log(`autoclaim: rate limited on ${project.name}, holding off ${Math.round(waitMs / 1000)}s`);
+    return `retry:429`;
   }
 
   // 5xx and transport failures are transient, and while the board is hot we come
