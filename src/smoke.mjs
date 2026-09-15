@@ -9,7 +9,7 @@ const run = async () => {
   try {
     const page = await context.newPage();
     const finalUrl = await openPortal(page);
-    const auth = await checkAuth(page);
+    const auth = await checkAuth(page, { afterNavigation: true });
     console.log('final url :', finalUrl);
     console.log('auth      :', auth);
     if (auth === 'ok') {

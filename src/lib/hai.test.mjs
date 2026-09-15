@@ -5,7 +5,7 @@ process.env.HAI_BOT_REQ_LIMIT = '0'; // never throttle the fake page
 // return value and never run this code).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getClaimedCount, claimNextTask, getClaimableTasks } from './hai.mjs';
+import { getClaimedCount, claimNextTask, getClaimableTasks, checkAuth } from './hai.mjs';
 
 /** A fake Playwright page whose evaluate() actually runs the callback with a
  *  fetch stub routing by tRPC procedure name. */
@@ -139,4 +139,51 @@ test('getClaimableTasks: list-call failure propagates a non-200 status', async (
   });
   const r = await getClaimableTasks(page, 'p');
   assert.equal(r.status, 502);
+});
+
+// --- checkAuth: the URL is a hint, the API is the verdict -------------------
+// A reused page is regularly between navigations, and treating "not on the
+// portal" as proof of expiry made the watch loop skip whole poll cycles and
+// alert on a session that was in fact live (2026-09-15).
+
+/** A fake page that is parked at `url` and would answer getSelf with `spec`. */
+function pageAt(url, spec = { status: 200, body: trpcOk({ id: 'me' }) }) {
+  const p = pageWithRoutes({ 'profile.getSelf': spec });
+  return { ...p, url: () => url };
+}
+
+test('checkAuth: mid-navigation about:blank is inconclusive, not expired', async () => {
+  assert.equal(await checkAuth(pageAt('about:blank')), 'unknown');
+});
+
+test('checkAuth: off-portal host mid-cycle is inconclusive, not expired', async () => {
+  assert.equal(await checkAuth(pageAt('https://accounts.google.com/signin')), 'unknown');
+});
+
+test('checkAuth: the login gateway IS expired once we just navigated to a real page', async () => {
+  const opts = { afterNavigation: true };
+  assert.equal(await checkAuth(pageAt('https://app.joinhandshake.com/access'), opts), 'expired');
+  assert.equal(await checkAuth(pageAt('https://ai.joinhandshake.com/auth/login'), opts), 'expired');
+});
+
+test('checkAuth: on the portal, a good getSelf is ok regardless of afterNavigation', async () => {
+  const url = 'https://ai.joinhandshake.com/fellow/projects';
+  assert.equal(await checkAuth(pageAt(url)), 'ok');
+  assert.equal(await checkAuth(pageAt(url), { afterNavigation: true }), 'ok');
+});
+
+test('checkAuth: a 401 from getSelf is still expired without any navigation', async () => {
+  const page = pageAt('https://ai.joinhandshake.com/fellow/projects', {
+    status: 401,
+    body: trpcErr('UNAUTHORIZED', 401),
+  });
+  assert.equal(await checkAuth(page), 'expired');
+});
+
+test('checkAuth: a 5xx from getSelf stays unknown so the session is not declared dead', async () => {
+  const page = pageAt('https://ai.joinhandshake.com/fellow/projects', {
+    status: 503,
+    body: 'gateway timeout',
+  });
+  assert.equal(await checkAuth(page), 'unknown');
 });

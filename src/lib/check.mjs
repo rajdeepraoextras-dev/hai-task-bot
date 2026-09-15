@@ -307,9 +307,12 @@ export async function runCheck(page, config, locked = false) {
     let auth = Date.now() < authOkUntil ? 'ok' : await checkAuth(page);
     if (auth !== 'ok') {
       // Covers both a genuine session expiry and the very first call on a
-      // fresh page that has never been navigated anywhere yet.
+      // fresh page that has never been navigated anywhere yet. This second
+      // look is the one allowed to convict on the URL alone: openPortal just
+      // asked for an authenticated page, so landing on the login gateway here
+      // means signed out rather than merely mid-navigation.
       await openPortal(page);
-      auth = await checkAuth(page);
+      auth = await checkAuth(page, { afterNavigation: true });
     }
 
     if (auth !== 'ok') {

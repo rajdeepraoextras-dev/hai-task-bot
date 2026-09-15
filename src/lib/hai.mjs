@@ -81,8 +81,11 @@ export async function openPortal(page) {
  *   'ok'      - signed in, API works
  *   'expired' - clearly signed out (login redirect or 401/403)
  *   'unknown' - could not tell (network error, Cloudflare, 5xx)
+ *
+ * Pass `afterNavigation` when the caller has just opened a known authenticated
+ * page (openPortal). Only then is the address bar evidence of expiry.
  */
-export async function checkAuth(page) {
+export async function checkAuth(page, { afterNavigation = false } = {}) {
   let url;
   try {
     url = new URL(page.url());
@@ -91,8 +94,19 @@ export async function checkAuth(page) {
   }
   // Signed-out users get bounced to the Handshake access/login gateway
   // (app.joinhandshake.com/access or ai.joinhandshake.com/auth) or to Google.
-  if (url.hostname !== 'ai.joinhandshake.com') return 'expired';
-  if (/^\/(auth|access|login|sign[_-]?in)/i.test(url.pathname)) return 'expired';
+  const offPortal =
+    url.hostname !== 'ai.joinhandshake.com' || /^\/(auth|access|login|sign[_-]?in)/i.test(url.pathname);
+
+  if (offPortal) {
+    // Being off the portal does not by itself prove expiry. The watch loop
+    // reuses one page for every cycle, so this fired while the page sat on
+    // about:blank or a redirect hop and reported a live session as expired:
+    // ~12% of cycles on 2026-09-15 returned early without polling the board at
+    // all, while the very same page was fetching task lists with a 200. Being
+    // bounced off a page we deliberately just opened is real evidence;
+    // anything else is inconclusive, so let the caller navigate and re-ask.
+    return afterNavigation ? 'expired' : 'unknown';
+  }
 
   await budget();
   return page.evaluate(async (base) => {
