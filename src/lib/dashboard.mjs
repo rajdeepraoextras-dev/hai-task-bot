@@ -457,17 +457,19 @@ function presentedToken(req, url) {
 }
 
 const LOGIN_PAGE = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HAI Bot</title>
+<title>HAI Task Bot</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 :root{color-scheme:dark}
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d1117;
- font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;color:#e6edf3}
-form{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:28px;width:min(340px,90vw)}
-h1{margin:0 0 4px;font-size:17px}p{margin:0 0 18px;color:#8b949e;font-size:13px}
-input{width:100%;box-sizing:border-box;padding:11px 13px;border-radius:9px;border:1px solid #30363d;
- background:#0d1117;color:#e6edf3;font-size:15px}
-button{margin-top:12px;width:100%;padding:11px;border:0;border-radius:9px;background:#2f81f7;color:#fff;
- font-size:15px;font-weight:600;cursor:pointer}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0c1017;
+ font:15px/1.5 Poppins,system-ui,-apple-system,Segoe UI,sans-serif;color:#f2f5fa}
+form{background:#131a26;border:1px solid #2d3a52;border-radius:16px;padding:28px;width:min(360px,92vw)}
+h1{margin:0 0 4px;font-size:18px;font-weight:600}p{margin:0 0 18px;color:#8892a3;font-size:13px}
+input{width:100%;box-sizing:border-box;padding:11px 13px;border-radius:10px;border:1px solid #243044;
+ background:#0f1520;color:#f2f5fa;font-size:15px;font-family:Poppins,system-ui,sans-serif}
+button{margin-top:12px;width:100%;padding:11px;border:0;border-radius:10px;background:linear-gradient(135deg,#3987e5,#9085e9);color:#fff;
+ font-size:15px;font-weight:600;cursor:pointer;font-family:Poppins,system-ui,sans-serif}
 </style>
 <form method="GET"><h1>HAI Task Bot</h1><p>Enter the dashboard access token.</p>
 <input name="k" type="password" placeholder="Access token" autofocus autocomplete="current-password">

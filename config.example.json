@@ -21,9 +21,18 @@
     "projects": [
       "a1d39753-ae51-41df-8c86-2b7e73c6bd6b"
     ],
-    "maxClaimsPerDay": 10,
-    "maxConcurrentClaimed": 10,
+    "maxClaimsPerDay": 0,
+    "maxConcurrentClaimed": 0,
     "minSecondsBetweenClaims": 10,
-    "activeHours": null
+    "activeHours": null,
+    "allowancePer24h": 10,
+    "volleySize": 6,
+    "strikePolling": true
+  },
+  "dashboardAllowOrigin": "https://YOUR-GITHUB-USER.github.io",
+  "pages": {
+    "repo": "YOUR-GITHUB-USER/hai-bot-dashboard",
+    "branch": "main",
+    "url": "https://YOUR-GITHUB-USER.github.io/hai-bot-dashboard/"
   }
 }

@@ -13,6 +13,7 @@ import path from 'node:path';
 import { DATA_DIR } from './paths.mjs';
 import { sendTelegram } from './telegram.mjs';
 import { log } from './log.mjs';
+import { publishEndpoint, pagesConfigured, pagesLink } from './pages.mjs';
 
 const TUNNEL_PATH = path.join(DATA_DIR, 'tunnel.json');
 // cloudflared's own startup chatter mentions https://api.trycloudflare.com (the
@@ -50,9 +51,15 @@ export function startTunnel(config) {
     const full = `${url}/?k=${encodeURIComponent(config.dashboardToken)}`;
     await writeFile(TUNNEL_PATH, JSON.stringify({ url, full, at: Date.now() }, null, 2)).catch(() => {});
     log(`tunnel: up at ${url}`);
+    // Keep the GitHub Pages copy pointed at this tunnel, so its URL stays the
+    // one stable link. Fire-and-forget: the direct link below works regardless.
+    if (pagesConfigured(config)) publishEndpoint(config, url).catch((e) => log('pages: publish failed', String(e)));
+    const stable = pagesLink(config);
     await sendTelegram(
       config,
-      `🌐 <b>Dashboard is online</b>\nThis link changes whenever the tunnel restarts, so use this one:\n\n${full}`,
+      `🌐 <b>Dashboard is online</b>\n` +
+        (stable ? `Stable link — bookmark this one:\n${stable}\n\n` : '') +
+        `Direct tunnel link (changes on every restart):\n${full}`,
     ).catch((e) => log('tunnel: telegram announce failed', String(e)));
   };
 

@@ -14,7 +14,8 @@
     "telegram-setup": "node src/telegram-setup.mjs",
     "test": "node --test \"src/**/*.test.mjs\"",
     "recover-state": "node src/recover-state.mjs",
-    "seed-drops": "node src/seed-drops.mjs"
+    "seed-drops": "node src/seed-drops.mjs",
+    "build-pages": "node src/build-pages.mjs"
   },
   "dependencies": {
     "playwright": "^1.49.1"
