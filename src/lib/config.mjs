@@ -50,6 +50,14 @@ export async function loadConfig() {
     browserChannel: cfg.browserChannel ? String(cfg.browserChannel) : undefined,
     notifyOnStart: cfg.notifyOnStart !== false,
     heartbeatHours: Number(cfg.heartbeatHours) >= 0 ? Number(cfg.heartbeatHours) : 0,
+    // How long you actually have on a claimed task. NOT the pipeline stage's
+    // own timeLimit, which the API reports as 10h on Attempt and 5h on Attempt
+    // 2 - those describe the stage, not the fellow's working deadline, and
+    // counting down from them called tasks overdue with hours still to run.
+    taskDeadlineHours: (() => {
+      const n = Number(cfg.taskDeadlineHours);
+      return Number.isFinite(n) && n > 0 ? Math.min(168, n) : 24;
+    })(),
     // Local status dashboard: 0 disables it, otherwise a localhost port.
     dashboardPort:
       cfg.dashboardPort === 0

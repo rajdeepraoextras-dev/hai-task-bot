@@ -119,6 +119,7 @@ export async function buildStatus(config) {
   // --- config summary (NEVER expose the telegram token or the dash token) ---
   out.config = {
     pollIntervalSeconds: config?.pollIntervalSeconds ?? null,
+    taskDeadlineHours: config?.taskDeadlineHours ?? 24,
     projects: (config?.projects ?? []).map((p) => ({ id: p.id, name: p.name })),
     autoClaim: config?.autoClaim
       ? {
@@ -302,7 +303,11 @@ export async function buildStatus(config) {
                 const t = (held.tasks || []).find((x) => x.id === id) || {};
                 const since = t.firstSeenAt || null;
                 const heldMs = since ? now - since : null;
-                const limitMs = t.timeLimitSec ? t.timeLimitSec * 1000 : null;
+                // The fellow's own deadline, not the stage's. The stage
+                // limit is still reported below, because it is real data and
+                // worth seeing - it is just not what runs out.
+                const deadlineH = Number(out.config.taskDeadlineHours) || 24;
+                const limitMs = deadlineH * 3600 * 1000;
                 return {
                   id,
                   short: String(id).slice(0, 8),
@@ -318,8 +323,10 @@ export async function buildStatus(config) {
                   heldSince: since,
                   heldMs,
                   heldExact: !!t.seenExact,
-                  timeLimitSec: t.timeLimitSec ?? null,
-                  remainingMs: limitMs != null && heldMs != null ? limitMs - heldMs : null,
+                  // What the portal says about the pipeline stage itself.
+                  stageTimeLimitSec: t.timeLimitSec ?? null,
+                  timeLimitSec: limitMs / 1000,
+                  remainingMs: heldMs != null ? limitMs - heldMs : null,
                   repoUrl: t.repoUrl ?? null,
                   category: t.category ?? null,
                   ci: t.repoUrl ? ci[t.repoUrl] || null : null,

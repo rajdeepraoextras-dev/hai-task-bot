@@ -552,7 +552,7 @@ async function tick(){
   $('heldcount').textContent = held ? held.count + (cw.localConcurrentCap ? ' / ' + cw.localConcurrentCap : '') : '';
   $('held').innerHTML = held && held.tasks.length
     ? '<div class="scroll"><table><thead><tr><th>Task</th><th>Status</th><th>Build</th>' +
-      '<th>GitHub PR</th><th>Pipeline checks</th><th>Held for</th><th>Deadline</th></tr></thead><tbody>' +
+      '<th>GitHub PR</th><th>Pipeline checks</th><th>Held for</th><th>Time left</th></tr></thead><tbody>' +
       held.tasks.map(t => {
         const over = t.remainingMs != null && t.remainingMs <= 0;
         const soon = t.remainingMs != null && t.remainingMs > 0 && t.remainingMs < 2*3600*1000;
@@ -630,6 +630,7 @@ async function tick(){
     ['Local daily cap', ac.maxClaimsPerDay ? ac.maxClaimsPerDay : '<span class="muted">off</span>'],
     ['Local held cap', ac.maxConcurrentClaimed ? ac.maxConcurrentClaimed : '<span class="muted">off</span>'],
     ['Believed allowance', (ac.allowancePer24h ?? 10) + ' per 24h <span class="muted">(informational)</span>'],
+    ['Task deadline', (d.config.taskDeadlineHours ?? 24) + 'h from claiming'],
     ['Min gap between claims', (ac.minSecondsBetweenClaims ?? '\\u2014') + 's'],
     ['Active hours', hrs],
     ['Watching', (d.config.projects||[]).map(p=>esc(p.name)).join(', ') || '\\u2014'],
