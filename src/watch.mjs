@@ -44,7 +44,7 @@ const run = async () => {
 
   await log(
     `watch started — every ${config.pollIntervalSeconds}s${
-      config.strikePolling ? ', 0.4s around predicted drops' : ''
+      config.autoClaim.strikePolling !== false ? ', 0.4s around predicted drops' : ''
     } — projects: ${config.projects.map((p) => p.name).join(', ')} — autoClaim ${
       config.autoClaim.enabled
         ? config.autoClaim.dryRun
@@ -145,7 +145,7 @@ const run = async () => {
       hot,
       schedule,
       idleGapMs: config.pollIntervalSeconds * 1000,
-      strikePolling: config.strikePolling,
+      strikePolling: config.autoClaim.strikePolling !== false,
       now,
     });
     if (plan.tier === 'strike') {

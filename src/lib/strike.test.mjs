@@ -92,3 +92,12 @@ test('the strike window opens before the fitted instant so an early drop is stil
   assert.ok(lead >= 4000, 'drops have arrived up to ~4s before the fitted phase');
   assert.ok(STRIKE_TIERS[0].tailMs >= lead, 'the claimable seconds are all after the instant');
 });
+
+test('the watch loop reads strikePolling from autoClaim, where config.mjs puts it', async () => {
+  // It was read as config.strikePolling, which is always undefined. planGap's
+  // default made that behave as "on", so the switch silently did nothing.
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /config\.strikePolling/, 'strikePolling does not live at the top level of config');
+  assert.match(src, /strikePolling: config\.autoClaim\.strikePolling !== false/);
+});
