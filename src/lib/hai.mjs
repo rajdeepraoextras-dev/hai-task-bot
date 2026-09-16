@@ -46,6 +46,23 @@ async function budget(priority = false) {
   }
 }
 
+// --- latency recorder ------------------------------------------------------
+// waitMs is time queued behind the rate limiter; netMs is the request itself.
+// Kept separate because they have completely different fixes: the first means
+// we are over-polling, the second is the network or the portal.
+const timings = {};
+
+function record(name, waitMs, netMs) {
+  timings[name] = { waitMs, netMs, at: Date.now() };
+}
+
+/** Last recorded latency per call, for logging. Shallow copy. */
+export function lastTimings() {
+  const out = {};
+  for (const k of Object.keys(timings)) out[k] = { ...timings[k] };
+  return out;
+}
+
 /** How much of the per-minute budget is spoken for, for the dashboard. */
 export function requestBudget() {
   trim(Date.now());
@@ -159,8 +176,10 @@ export async function isAuthenticated(page) {
  * Returns { status, hasClaimable, tasks, retryAfterSeconds, raw }.
  */
 export async function getClaimableTasks(page, projectId) {
+  const t0 = Date.now();
   await budget();
-  return page.evaluate(
+  const t1 = Date.now();
+  const out = await page.evaluate(
     async ({ base, projectId, timeoutMs }) => {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
       const ctl = new AbortController();
@@ -200,6 +219,8 @@ export async function getClaimableTasks(page, projectId) {
     },
     { base: TRPC, projectId, timeoutMs: POLL_TIMEOUT_MS },
   );
+  record('list', t1 - t0, Date.now() - t1);
+  return out;
 }
 
 /**
@@ -213,8 +234,10 @@ export async function getClaimableTasks(page, projectId) {
  * shape. Callers MUST treat activeCount == null as "unknown -> do not claim".
  */
 export async function getClaimedCount(page, projectId) {
+  const t0 = Date.now();
   await budget();
-  return page.evaluate(
+  const t1 = Date.now();
+  const out = await page.evaluate(
     async ({ base, projectId, timeoutMs }) => {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
       const ctl = new AbortController();
@@ -304,6 +327,8 @@ export async function getClaimedCount(page, projectId) {
     },
     { base: TRPC, projectId, timeoutMs: POLL_TIMEOUT_MS },
   );
+  record('held', t1 - t0, Date.now() - t1);
+  return out;
 }
 
 /**
@@ -352,8 +377,10 @@ export async function getSelfProfileId(page) {
  * Returns the same shape as claimNextTask so callers can treat them alike.
  */
 export async function claimTask(page, taskId, claimerId) {
+  const t0 = Date.now();
   await budget(true); // a claim may spend the reserve
-  return page.evaluate(
+  const t1 = Date.now();
+  const out = await page.evaluate(
     async ({ base, taskId, claimerId, timeoutMs }) => {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -404,6 +431,8 @@ export async function claimTask(page, taskId, claimerId) {
     },
     { base: TRPC, taskId, claimerId, timeoutMs: CLAIM_TIMEOUT_MS },
   );
+  record('claim', t1 - t0, Date.now() - t1);
+  return out;
 }
 
 /**

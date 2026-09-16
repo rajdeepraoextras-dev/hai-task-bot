@@ -386,6 +386,7 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       const picks = shuffled(targets).slice(0, n);
       tried = picks.length;
 
+      const volleyAt = Date.now();
       const results = await Promise.all(
         picks.map((id) =>
           claimTask(page, id, claimerId).catch((e) => ({
@@ -416,12 +417,13 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         results.find((_, i) => kinds[i] !== 'lost') ||
         results[0];
 
+      const volleyMs = Date.now() - volleyAt;
       if (tried > 1) {
         const parts = [`${wins.length} won`, `${lostCount} lost to other fellows`];
         if (throttledCount) parts.push(`${throttledCount} throttled (429)`);
         if (refusedCount) parts.push(`${refusedCount} refused by the portal`);
         if (errCount) parts.push(`${errCount} server error(s)`);
-        log(`autoclaim: volley of ${tried} on ${project.name} — ${parts.join(', ')}`);
+        log(`autoclaim: volley of ${tried} on ${project.name} in ${volleyMs}ms — ${parts.join(', ')}`);
       }
       if (said.size) {
         log(

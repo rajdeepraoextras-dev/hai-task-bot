@@ -10,6 +10,7 @@ import {
   taskKey,
   taskLabel,
   getSelfProfileId,
+  lastTimings,
 } from './hai.mjs';
 import { maybeAutoClaim, resetVolleyAdaptation } from './claim.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
@@ -208,8 +209,22 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     log(`project ${project.name}: held-task list unreadable this cycle — deferring to auto-claim verdict`);
   }
 
+  // Where the milliseconds went on this cycle. Only attached when the board
+  // was non-empty: on an idle poll it is noise on every single line.
+  const tm = lastTimings();
+  const timingBits =
+    res.tasks.length > 0
+      ? {
+          listMs: tm.list ? tm.list.netMs : null,
+          listWaitMs: tm.list && tm.list.waitMs > 5 ? tm.list.waitMs : undefined,
+          heldMs: tm.held && Date.now() - tm.held.at < 5000 ? tm.held.netMs : undefined,
+          claimMs: tm.claim && Date.now() - tm.claim.at < 5000 ? tm.claim.netMs : undefined,
+        }
+      : {};
+
   summary.projects[project.name] = {
     tasks: res.tasks.length,
+    ...timingBits,
     newTasks: newTasks.length,
     hasClaimable: res.hasClaimable,
     new: newKeys.size,
