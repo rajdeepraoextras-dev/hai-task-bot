@@ -59,7 +59,7 @@ practical. It only re-navigates when the auth check actually fails.
 | `src/lib/state.mjs` | atomic JSON ledger with `.bak` recovery and a `loadFailed` sentinel |
 | `src/lib/lock.mjs` | single-claimer lock with a PID + heartbeat |
 | `src/lib/dashboard.mjs` | status assembly, token auth, HTTP server |
-| `src/lib/dashboard-page.mjs` | the dashboard HTML/CSS/JS |
+| `src/lib/dashboard-page.mjs` | the dashboard HTML/CSS/JS, rendered in two modes (served / static) |
 | `src/lib/github.mjs` | task -> GitHub repo -> PR -> check runs, cached |
 | `src/lib/prs.mjs` | backend for the PR Pipeline Monitor: /api/prs and /api/labels |
 | `src/web/pr-monitor.html` | the PR Pipeline Monitor page (vendored from pr-pipeline-monitor) |
@@ -254,16 +254,28 @@ If the held count cannot be read, the bot **fails closed** and does not claim.
 
 Served by the bot itself at `http://localhost:7878`.
 
+Poppins throughout, numbers included: large figures use proportional digits,
+while columns and timestamps use tabular ones so they line up. No state is
+carried by colour alone — every status also carries a word or a mark, so it
+survives a colourblind reader, a screenshot and a phone in sunlight.
+
 - **Status header** — running / stale / down, uptime, last poll
-- **Banners** — session expired, rate limiting, rework backlog, slots full
-- **Stat cards** — auto-claim mode, tasks available now, held vs capacity, claims today and all-time, real measured poll cadence
+- **Hero** — a live countdown to the next predicted drop, which becomes the
+  number of tasks on the board the moment a batch lands
+- **Banners** — session expired, rate limiting, rework backlog, paused, and a
+  note when the trailing-24h tally has reached the believed allowance
+- **Stat cards** — available now, claimed in the last 24h, held, auto-claim
+  mode, claims all-time, real measured poll cadence against the request budget
 - **Task availability** — when tasks were last available, current open window, and a history table of past windows with duration, peak task count, and **how many you actually claimed** in each
 - **Tasks you hold** — a table of every held task: id (linked), status, build passing/failing, its **GitHub PR**, that PR's **pipeline check results** with the failing check names linked, how long you have held it, and time left against the stage deadline
 - **Claims by day** — 30 day bar chart
+- **Claim allowance** — the rolling 24h tally against the believed allowance,
+  which local gates (if any) are on, and when the next slot frees
+- **Drop schedule** — the inferred period and phase, and the next predicted drop
 - **Config and health** — effective settings; polls, errors, rate limits, restarts in the last hour
 - **Live log** — full tail with text filter, poll-line toggle, pause, severity colouring
 
-Endpoints: `/` (page), `/api/status`, `/api/logs?limit=&polls=&q=`, `/healthz`,
+Endpoints: `/` (page), `/api/status`, `/api/logs?limit=&polls=&q=`, `/api/pause`, `/healthz`,
 plus the PR Pipeline Monitor below at `/prs`, `/api/prs` and `/api/labels`.
 
 ### PR Pipeline Monitor (`/prs`)
@@ -484,6 +496,9 @@ restart the old code.
 | Claims stop while tasks are listed | Almost certainly the rework gate. Check the dashboard's held-tasks panel; tasks in `task_fix_in_progress` occupy slots until you submit them. |
 | `saveState failed EPERM` | Transient file lock, usually antivirus. Harmless once; investigate if repeated. |
 | Tunnel URL not arriving | Confirm `cloudflared` is on `PATH` and `dashboardToken` is non-empty. |
+| Pages copy says "no endpoint yet" | The bot has not published since its last tunnel start. Check `data/bot.log` for a `pages:` line, and that the `gh` CLI can write to `pages.repo`. |
+| Pages copy says "token rejected" | Open the newest Telegram link (it carries `#k=…`), or paste the token into the prompt. |
+| Claims all fail while tasks are listed | Read the log: `lost … race(s)` is normal contention, `throttled` is the claim endpoint's own rate limit, and `REFUSED` is the portal declining on its rules — usually the 24h allowance, which the note above it names outright. |
 
 ---
 
