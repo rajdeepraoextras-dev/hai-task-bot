@@ -369,3 +369,67 @@ test('spacing is global: a second project cannot claim right after the first in 
   assert.match(r, /^spacing/);
   assert.equal(s.claimLog.length, 1, 'only the first project claimed');
 });
+
+// --- 2026-09-16: caps optional, pause wired, throttle classified ----------
+
+const { classifyClaimResult, _resetClaimStateForTests } = await import('./claim.mjs');
+const { setPause } = await import('./pause.mjs');
+
+test.beforeEach(() => _resetClaimStateForTests());
+
+test('the dashboard pause switch stops claiming before any request is made', async () => {
+  await setPause(true);
+  try {
+    const page = fakePage({ counts: [0, 0] });
+    const s = freshState();
+    const r = await maybeAutoClaim({ page, config: cfg(), project, state: s, allProjectIds: ALL, locked: true });
+    assert.equal(r, 'paused');
+    assert.equal(page._claimCalls.count, 0, 'no mutation while paused');
+    assert.equal(s.lastClaimAttemptAt, 0, 'not even counted as an attempt');
+  } finally {
+    await setPause(false);
+  }
+});
+
+test('maxClaimsPerDay: 0 means no local per-day gate at all', async () => {
+  const today = new Date().toISOString();
+  const s = { ...freshState(), claimLog: [today, today, today, today, today] };
+  const r = await maybeAutoClaim({
+    page: fakePage({ counts: [0, 0, 1], claimResult: { status: 200, ok: true, claimedId: 't1', link: null, error: null, raw: '{}' } }),
+    config: cfg({ maxClaimsPerDay: 0 }),
+    project,
+    state: s,
+    allProjectIds: ALL,
+    locked: true,
+  });
+  assert.equal(r, 'claimed', 'five claims today must not block when the cap is off');
+});
+
+test('maxConcurrentClaimed: 0 means no local held-count gate', async () => {
+  const r = await maybeAutoClaim({
+    page: fakePage({ counts: [4, 6, 11], claimResult: { status: 200, ok: true, claimedId: 't9', link: null, error: null, raw: '{}' } }),
+    config: cfg({ maxConcurrentClaimed: 0 }),
+    project,
+    state: freshState(),
+    allProjectIds: ALL,
+    locked: true,
+  });
+  assert.equal(r, 'claimed', 'holding 10 must not block when the ceiling is off');
+});
+
+test('a cap that is still set (> 0) keeps working exactly as before', async () => {
+  const r = await maybeAutoClaim({ page: fakePage({ counts: [4, 6] }), config: cfg({ maxConcurrentClaimed: 10 }), project, state: freshState(), allProjectIds: ALL, locked: true });
+  assert.match(r, /^blocked: holding 10\/10/);
+});
+
+test('classifyClaimResult tells a race from a throttle from a refusal', () => {
+  const base = { status: 200, ok: true, serverConfirmed: true, claimedId: 'x', error: null };
+  assert.equal(classifyClaimResult(base), 'won');
+  assert.equal(classifyClaimResult({ status: 409, serverConfirmed: false, error: 'Task x already has an active claim by profile y' }), 'lost');
+  assert.equal(classifyClaimResult({ status: 429, serverConfirmed: false, error: 'USER_THROTTLED' }), 'throttled');
+  assert.equal(classifyClaimResult({ status: 400, serverConfirmed: false, error: 'You have reached the maximum number of claims allowed in 24 hours' }), 'refused');
+  assert.equal(classifyClaimResult({ status: 403, serverConfirmed: false, error: 'Claim limit exceeded' }), 'refused');
+  assert.equal(classifyClaimResult({ status: 400, serverConfirmed: false, error: 'Bad Request' }), 'error', 'an unexplained 4xx is not silently a refusal');
+  assert.equal(classifyClaimResult({ status: 500, serverConfirmed: false, error: 'Internal server error' }), 'error');
+  assert.equal(classifyClaimResult({ status: 0, serverConfirmed: false, error: 'fetch failed' }), 'error');
+});

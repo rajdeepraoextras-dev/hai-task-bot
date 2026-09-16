@@ -39,11 +39,41 @@ test('dryRun defaults true even when enabled is set', async () => {
   assert.equal((await loadConfig()).autoClaim.dryRun, true);
 });
 
-test('maxConcurrentClaimed is clamped to [1, 10]', async () => {
+test('maxConcurrentClaimed is clamped to [0, 10], where 0 switches the local ceiling off', async () => {
   await write({ autoClaim: { enabled: true, projects: ['p1'], maxConcurrentClaimed: 999 } });
   assert.equal((await loadConfig()).autoClaim.maxConcurrentClaimed, 10);
   await write({ autoClaim: { enabled: true, projects: ['p1'], maxConcurrentClaimed: 0 } });
-  assert.equal((await loadConfig()).autoClaim.maxConcurrentClaimed, 1);
+  assert.equal((await loadConfig()).autoClaim.maxConcurrentClaimed, 0);
+  await write({ autoClaim: { enabled: true, projects: ['p1'], maxConcurrentClaimed: -4 } });
+  assert.equal((await loadConfig()).autoClaim.maxConcurrentClaimed, 0);
+});
+
+test('the local per-day ceiling defaults to off; the portal enforces its own', async () => {
+  await write({ autoClaim: { enabled: true, projects: ['p1'] } });
+  const c = await loadConfig();
+  assert.equal(c.autoClaim.maxClaimsPerDay, 0);
+  assert.equal(c.autoClaim.allowancePer24h, 10, 'the believed portal allowance is informational and defaults to 10');
+  assert.equal(c.autoClaim.volleySize, 6);
+  assert.equal(c.autoClaim.strikePolling, true);
+});
+
+test('volleySize is clamped to [1, 10] and strikePolling can be switched off', async () => {
+  await write({ autoClaim: { enabled: true, projects: ['p1'], volleySize: 40, strikePolling: false } });
+  const c = await loadConfig();
+  assert.equal(c.autoClaim.volleySize, 10);
+  assert.equal(c.autoClaim.strikePolling, false);
+});
+
+test('dashboardAllowOrigin(s) and pages are optional and normalised', async () => {
+  await write({});
+  let c = await loadConfig();
+  assert.deepEqual(c.dashboardAllowOrigins, []);
+  assert.equal(c.pages.repo, '');
+  await write({ dashboardAllowOrigin: 'https://x.github.io', pages: { repo: 'x/y', url: 'https://x.github.io/y/' } });
+  c = await loadConfig();
+  assert.deepEqual(c.dashboardAllowOrigins, ['https://x.github.io']);
+  assert.equal(c.pages.repo, 'x/y');
+  assert.equal(c.pages.branch, 'main');
 });
 
 test('maxClaimsPerDay is clamped to <= 50', async () => {

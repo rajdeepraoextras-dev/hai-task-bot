@@ -6,12 +6,11 @@ import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
+import { planGap } from './lib/strike.mjs';
+import { describeSchedule, nextDropAt } from './lib/schedule.mjs';
 import { pathToFileURL } from 'node:url';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// Gap between polls while tasks are actually on the board.
-const HOT_GAP_MS = 1200;
 
 const run = async () => {
   const config = await loadConfig();
@@ -44,9 +43,9 @@ const run = async () => {
   process.on('SIGTERM', () => stop('SIGTERM'));
 
   await log(
-    `watch started — every ${config.pollIntervalSeconds}s — projects: ${config.projects
-      .map((p) => p.name)
-      .join(', ')} — autoClaim ${
+    `watch started — every ${config.pollIntervalSeconds}s${
+      config.strikePolling ? ', 0.4s around predicted drops' : ''
+    } — projects: ${config.projects.map((p) => p.name).join(', ')} — autoClaim ${
       config.autoClaim.enabled
         ? config.autoClaim.dryRun
           ? 'DRY-RUN'
@@ -67,8 +66,11 @@ const run = async () => {
 
   let consecutiveFailures = 0;
   let stuckAlerted = false;
-  let extraWaitMs = 0; // one-off backoff (rate limit, or at the concurrent cap)
+  let extraWaitMs = 0; // one-off backoff (rate limit, or at a local concurrent cap)
   let hot = false; // tasks are on the board and claimable -> poll aggressively
+  let schedule = null; // the inferred drop grid, refreshed from every cycle's state
+  let scheduleLocked = null; // last logged lock state, so the transition is logged once
+  let armedFor = 0; // the drop instant the current strike window is aimed at
 
   while (!stopping) {
     const started = Date.now();
@@ -77,19 +79,28 @@ const run = async () => {
       if (lock.ok) await refreshClaimLock();
       const summary = await runCheck(page, config, lock.ok);
       hot = !!summary.hot;
-      await log('poll', summary);
+      if (summary.schedule) schedule = summary.schedule;
+      // The schedule object is bulky and constant between drops; keep it out of
+      // the per-cycle poll line.
+      const { schedule: _omit, ...loggable } = summary;
+      await log('poll', loggable);
       await maybeHeartbeat(config);
       if (consecutiveFailures > 0) await log(`recovered after ${consecutiveFailures} failed cycle(s)`);
       consecutiveFailures = 0;
       stuckAlerted = false;
+
+      if (schedule && scheduleLocked !== !!schedule.locked) {
+        scheduleLocked = !!schedule.locked;
+        await log(`schedule: ${describeSchedule(schedule)}`);
+      }
 
       // The portal rate-limits at ~60 req/min — honour a 429's Retry-After.
       if (summary.rateLimitedForSec) {
         extraWaitMs = summary.rateLimitedForSec * 1000;
         await log(`rate limited — pausing ${summary.rateLimitedForSec}s`);
       } else if (
-        // Nothing to do but poll: sitting at the concurrent-claim ceiling, or
-        // notify-only with tasks around. Slow right down to spare the API.
+        // Nothing to do but poll: sitting at a local concurrent-claim ceiling,
+        // or notify-only with tasks around. Slow right down to spare the API.
         Object.values(summary.projects || {}).some(
           (p) => typeof p === 'object' && /^blocked: holding \d+\/\d+/.test(p.autoClaim || ''),
         )
@@ -123,17 +134,35 @@ const run = async () => {
         ).catch(() => {});
       }
     }
+
     // Cadence. Tasks get taken within seconds of appearing, so while the board
-    // is hot we come straight back rather than sleeping a full interval; the
-    // request budget in hai.mjs is what actually keeps us under the portal's
-    // rate limit. Idle cycles keep the configured interval.
+    // is hot we come straight back rather than sleeping a full interval. When
+    // the drop grid is locked, the seconds around the predicted instant are
+    // polled at 0.4s (see strike.mjs). The request budget in hai.mjs is what
+    // actually keeps us under the portal's rate limit.
+    const now = Date.now();
+    const plan = planGap({
+      hot,
+      schedule,
+      idleGapMs: config.pollIntervalSeconds * 1000,
+      strikePolling: config.strikePolling,
+      now,
+    });
+    if (plan.tier === 'strike') {
+      // The drop this window is aimed at: the next one, or the one that just
+      // passed if we are in the tail. Logged once per window.
+      const drop = plan.msToDrop != null ? now + plan.msToDrop : nextDropAt(schedule, now);
+      if (drop && drop !== armedFor) {
+        armedFor = drop;
+        await log(
+          `strike: armed — polling every ${plan.gapMs}ms around the predicted drop at ${new Date(drop)
+            .toISOString()
+            .slice(11, 23)}Z`,
+        );
+      }
+    }
     const elapsed = Date.now() - started;
-    const target = hot ? HOT_GAP_MS : config.pollIntervalSeconds * 1000;
-    // The old 5s floor silently overrode the configured interval no matter what
-    // it said. The request budget in hai.mjs is the real guard against the
-    // portal's rate limit.
-    const floor = hot ? 250 : 400;
-    await sleep(Math.max(floor, target - elapsed) + extraWaitMs);
+    await sleep(Math.max(plan.floorMs, plan.gapMs - elapsed) + extraWaitMs);
   }
 };
 

@@ -70,6 +70,21 @@ export async function loadConfig() {
       enabled: cfg.tunnel?.enabled === true,
       cloudflaredPath: cfg.tunnel?.cloudflaredPath ? String(cfg.tunnel.cloudflaredPath) : '',
     },
+    // Origins allowed to call the API cross-site (the GitHub Pages copy of the
+    // dashboard). The token is still required on every request.
+    dashboardAllowOrigins: Array.isArray(cfg.dashboardAllowOrigins)
+      ? cfg.dashboardAllowOrigins.map(String).filter(Boolean)
+      : cfg.dashboardAllowOrigin
+        ? [String(cfg.dashboardAllowOrigin)]
+        : [],
+    // Static copy of the dashboard on GitHub Pages. When set, the bot commits
+    // the current tunnel URL to endpoint.json in that repo whenever the tunnel
+    // comes up, so the Pages URL is the one stable link to bookmark.
+    pages: {
+      repo: cfg.pages?.repo ? String(cfg.pages.repo) : '',
+      branch: cfg.pages?.branch ? String(cfg.pages.branch) : 'main',
+      url: cfg.pages?.url ? String(cfg.pages.url) : '',
+    },
     projects,
     autoClaim,
   };
@@ -112,7 +127,7 @@ function normalizeAutoClaim(raw, projects, problems) {
     HHMM.test(activeHours.start) &&
     HHMM.test(activeHours.end) &&
     hhmmToMin(activeHours.start) > hhmmToMin(activeHours.end);
-  if (enabled && wrapsMidnight) {
+  if (enabled && wrapsMidnight && num(ac.maxClaimsPerDay, 0, 0, 50) > 0) {
     console.warn(
       `[config] autoClaim.activeHours ${activeHours.start}-${activeHours.end} spans midnight; ` +
         `the daily cap (${num(ac.maxClaimsPerDay, 5, 0, 50)}) resets at 00:00 local, so one overnight ` +
@@ -124,8 +139,19 @@ function normalizeAutoClaim(raw, projects, problems) {
     enabled,
     dryRun: ac.dryRun !== false, // default TRUE — safe until explicitly turned off
     projects: list.filter((id) => projectIds.has(id)),
-    maxClaimsPerDay: num(ac.maxClaimsPerDay, 5, 0, 50),
-    maxConcurrentClaimed: num(ac.maxConcurrentClaimed, 10, 1, 10),
+    // Local ceilings. Both are OFF at 0 (the default for the daily one): the
+    // portal enforces its own limits and answers a claim it will not allow, so
+    // the bot reports what the server said rather than second-guessing it.
+    maxClaimsPerDay: num(ac.maxClaimsPerDay, 0, 0, 50),
+    maxConcurrentClaimed: num(ac.maxConcurrentClaimed, 10, 0, 10),
+    // What the portal is believed to allow per rolling 24h. Informational only:
+    // it drives a log note and the dashboard, never a block.
+    allowancePer24h: num(ac.allowancePer24h, 10, 0, 100),
+    // Parallel task.claimTask posts per cycle. The portal throttles the claim
+    // endpoint separately, so the volley narrows itself when that happens.
+    volleySize: num(ac.volleySize, 6, 1, 10),
+    // Poll at 400ms around each predicted drop once the grid is locked.
+    strikePolling: ac.strikePolling !== false,
     minSecondsBetweenClaims: num(ac.minSecondsBetweenClaims, 120, 1, 86400),
     activeHours,
   };

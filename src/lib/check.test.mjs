@@ -669,3 +669,110 @@ test('a genuine non-transient failure still alarms', async () => {
   assert.equal(s.projects['Project Dynamo'].autoClaim, 'no-claim:400');
   assert.match(drainMessages(), /did not take/i, 'a real 4xx is still worth telling the user about');
 });
+
+// --- 2026-09-16: drop recording, pause, throttle adaptation, schedule ----
+
+const { _resetClaimStateForTests } = await import('./claim.mjs');
+const { setPause } = await import('./pause.mjs');
+beforeEach(() => _resetClaimStateForTests());
+
+const THROTTLED = {
+  status: 429, ok: false, serverConfirmed: false, claimedId: null,
+  claimedTaskStatus: null, link: null, error: 'USER_THROTTLED', raw: '{}',
+};
+const REFUSED = {
+  status: 400, ok: false, serverConfirmed: false, claimedId: null,
+  claimedTaskStatus: null, link: null, error: 'You have reached the maximum number of claims allowed', raw: '{}',
+};
+
+test('a batch opening is recorded as a drop, timed between the last empty poll and this one', async () => {
+  const before = Date.now();
+  await runCheck(fakePage({ claimable: 0 }), config(), true); // sets lastEmptyAt
+  await new Promise((r) => setTimeout(r, 30));
+  await runCheck(fakePage({ claimable: 3, heldByProject: { [PID]: 0 } }), config({ maxClaimsPerDay: 50 }), true);
+  const after = Date.now();
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  assert.equal(st.dropLog.length, 1, 'exactly one drop for one batch');
+  assert.ok(st.dropLog[0] >= before && st.dropLog[0] <= after, 'estimated inside the bracketing polls');
+  // The same batch seen again is not a second drop.
+  await runCheck(fakePage({ claimable: 3, heldByProject: { [PID]: 1 } }), config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(JSON.parse(await readFile(STATE_PATH, 'utf8')).dropLog.length, 1);
+});
+
+test('paused: still pings that tasks are available, claims nothing, and is not "hot"', async () => {
+  await setPause(true);
+  try {
+    const targetedClaims = [];
+    const page = fakePage({ claimable: 2, heldByProject: { [PID]: 0 }, targetedClaims });
+    const s = await runCheck(page, config(), true);
+    assert.equal(s.projects['Project Dynamo'].autoClaim, 'paused');
+    assert.equal(targetedClaims.length, 0, 'no claim posts while paused');
+    assert.notEqual(s.hot, true, 'a paused bot must not spin at hot cadence');
+    assert.match(drainMessages(), /claimable task/i, 'availability ping still goes out');
+    assert.deepEqual(JSON.parse(await readFile(STATE_PATH, 'utf8')).claimLog, []);
+  } finally {
+    await setPause(false);
+  }
+});
+
+test('runCheck reports the inferred schedule for the watch loop', async () => {
+  const s = await runCheck(fakePage({ claimable: 0 }), config(), true);
+  assert.ok(s.schedule && typeof s.schedule.locked === 'boolean', 'schedule object present');
+  assert.equal(s.schedule.locked, false, 'nothing to lock onto yet');
+});
+
+test('throttle: a partly-throttled volley narrows the next volley to what got through', async () => {
+  // 6 posts: 2 lost (got through), 4 throttled -> next volley is 2.
+  const page = volleyPage([RACE_LOST, RACE_LOST, THROTTLED, THROTTLED, THROTTLED, THROTTLED]);
+  const seen = [];
+  const inner = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    if (fn.toString().includes('task.claimTask')) seen.push(arg.taskId);
+    return inner(fn, arg);
+  };
+  const s1 = await runCheck(page, config({ maxClaimsPerDay: 50, minSecondsBetweenClaims: 1 }), true);
+  assert.equal(s1.projects['Project Dynamo'].autoClaim, 'lost-race');
+  const firstVolley = seen.length;
+  assert.equal(firstVolley, 6);
+  const { writeFile } = await import('node:fs/promises');
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  st.lastClaimAttemptAt = 1; // age out spacing
+  await writeFile(STATE_PATH, JSON.stringify(st));
+  await runCheck(page, config({ maxClaimsPerDay: 50, minSecondsBetweenClaims: 1 }), true);
+  assert.equal(seen.length - firstVolley, 2, 'second volley sized to the 2 posts the portal let through');
+  assert.doesNotMatch(drainMessages(), /did not take/i, 'throttling is not alarmed on Telegram');
+});
+
+test('throttle: a fully-throttled volley stands off, then the next cycle is a cooldown', async () => {
+  const page = volleyPage([THROTTLED]);
+  const s1 = await runCheck(page, config({ maxClaimsPerDay: 50, minSecondsBetweenClaims: 1 }), true);
+  assert.equal(s1.projects['Project Dynamo'].autoClaim, 'throttled');
+  const { writeFile } = await import('node:fs/promises');
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  st.lastClaimAttemptAt = 1;
+  await writeFile(STATE_PATH, JSON.stringify(st));
+  const s2 = await runCheck(page, config({ maxClaimsPerDay: 50, minSecondsBetweenClaims: 1 }), true);
+  assert.match(s2.projects['Project Dynamo'].autoClaim, /^cooldown/);
+  assert.equal(s2.hot, true, 'still hot: tasks are on the board, come back quickly');
+  assert.doesNotMatch(drainMessages(), /did not take/i);
+});
+
+test('refused: the portal saying no on its own rules is logged as such and not alarmed', async () => {
+  const page = volleyPage([REFUSED]);
+  const s = await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'refused');
+  assert.doesNotMatch(drainMessages(), /did not take/i, 'a refusal is expected behaviour, not a bot fault');
+  assert.deepEqual(JSON.parse(await readFile(STATE_PATH, 'utf8')).claimLog, []);
+});
+
+test('with both local ceilings off, a full board and a full ledger still fire a volley', async () => {
+  const many = Array.from({ length: 12 }, (_, i) => U(700 + i));
+  const targetedClaims = [];
+  const { writeFile } = await import('node:fs/promises');
+  const today = new Date().toISOString();
+  await writeFile(STATE_PATH, JSON.stringify({ projects: {}, claims: {}, claimLog: Array(10).fill(today), lastClaimAttemptAt: 1 }));
+  const page = fakePage({ claimableIds: many, heldByProject: { [PID]: 10 }, targetedClaims });
+  const s = await runCheck(page, config({ maxConcurrentClaimed: 0, maxClaimsPerDay: 0 }), true);
+  assert.equal(s.projects['Project Dynamo'].autoClaim, 'claimed');
+  assert.ok(targetedClaims.length >= 1 && targetedClaims.length <= 6, 'volley sized by volleySize alone, got ' + targetedClaims.length);
+});

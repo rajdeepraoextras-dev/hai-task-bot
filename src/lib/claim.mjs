@@ -10,19 +10,53 @@ import {
 } from './hai.mjs';
 import { sendTelegram, escapeHtml } from './telegram.mjs';
 import { log } from './log.mjs';
+import { readPause } from './pause.mjs';
 
 const BLOCKED_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-// How many different tasks to try in a single poll cycle before giving up and
-// waiting for the next one. Each try is one request; the portal allows ~60/min.
-const MAX_CLAIM_ATTEMPTS = 6;
+// Absolute ceiling on parallel task.claimTask posts in one cycle, whatever the
+// config asks for. Each post is one request against the portal's budget.
+const MAX_VOLLEY = 10;
 
-/** Another fellow claimed this task between our poll and our claim. Try the next one. */
+// The claim endpoint has its own throttle, tighter than the read endpoints:
+// live volleys of five and six regularly saw most of their posts answered
+// USER_THROTTLED while two got through. A throttled post is a wasted post, so
+// the volley narrows to what got through, and if NOTHING got through the bot
+// stands off for a moment instead of hammering a closed door.
+const THROTTLE_BACKOFF_FIRST_MS = 2_000;
+const THROTTLE_BACKOFF_MAX_MS = 8_000;
+// When the portal refuses a claim on its own rules (allowance, eligibility)
+// nothing in this window will change its mind, so stop spending posts on it.
+const REFUSED_COOLDOWN_MS = 20_000;
+// The "you are probably at the allowance" note is worth one line per window.
+const HINT_COOLDOWN_MS = 10 * 60 * 1000;
+
+const LOST_RE = /already has an active claim|already claimed|CONFLICT/i;
+const THROTTLED_RE = /THROTTLED|TOO_MANY_REQUESTS|rate.?limit/i;
+const REFUSED_RE = /limit|maximum|allowance|quota|exceed|not (?:allowed|eligible|permitted)|cannot claim|too many/i;
+
+/**
+ * How the portal answered one task.claimTask post.
+ *   won        a clean 200 for the task we named: it is ours
+ *   lost       409 / "already has an active claim": another fellow got there first
+ *   throttled  429 / USER_THROTTLED: the claim endpoint's rate limit, not a verdict on the task
+ *   refused    a 4xx whose message is about limits or eligibility: the portal saying no on its own rules
+ *   error      anything else (5xx, transport failure, unparseable)
+ */
+export function classifyClaimResult(res) {
+  if (!res) return 'error';
+  const msg = String(res.error || '');
+  if (res.serverConfirmed && !LOST_RE.test(msg)) return 'won';
+  if (res.status === 409 || LOST_RE.test(msg)) return 'lost';
+  if (res.status === 429 || THROTTLED_RE.test(msg)) return 'throttled';
+  if (res.status >= 400 && res.status < 500 && REFUSED_RE.test(msg)) return 'refused';
+  return 'error';
+}
+
+/** Another fellow claimed this task between our poll and our claim. */
 function lostTheRace(res) {
-  return (
-    res.status === 409 ||
-    /already has an active claim|already claimed|CONFLICT/i.test(String(res.error || ''))
-  );
+  return classifyClaimResult(res) === 'lost';
 }
 
 /** Fisher-Yates. Avoids every bot piling onto the same head-of-list task. */
@@ -35,9 +69,36 @@ function shuffled(arr) {
   return a;
 }
 
+// --- module state ------------------------------------------------------------
 // When state.json is unreadable we can't persist a per-project cooldown, so the
 // "state unreadable" alert would otherwise fire every poll. Gate it in memory.
 let lastLoadFailedAlertAt = 0;
+// No volleys before this instant (set after a fully-throttled or refused volley).
+let cooldownUntil = 0;
+let throttleBackoffMs = 0;
+// Narrowed to what the portal let through when it throttled part of a volley.
+// Reset when the availability window closes (see check.mjs).
+let volleyCapAdaptive = null;
+let lastHintAt = 0;
+
+/** A new batch is a new window: forget what the last one's throttle taught. */
+export function resetVolleyAdaptation() {
+  volleyCapAdaptive = null;
+  throttleBackoffMs = 0;
+}
+
+/** Test hook: clear every piece of in-memory claim state. */
+export function _resetClaimStateForTests() {
+  resetVolleyAdaptation();
+  cooldownUntil = 0;
+  lastHintAt = 0;
+  lastLoadFailedAlertAt = 0;
+}
+
+/** What the volley sizing currently is, for the dashboard. */
+export function claimTuning() {
+  return { cooldownUntil, throttleBackoffMs, volleyCapAdaptive };
+}
 
 function toMinutes(hhmm) {
   const [h, m] = String(hhmm).split(':').map(Number);
@@ -63,6 +124,23 @@ function claimsToday(claimLog, now) {
     return !Number.isNaN(d.getTime()) && dateKey(d) === key;
   }).length;
 }
+
+/** Claims inside the trailing 24 hours, and when the oldest of them ages out. */
+export function trailing24h(claimLog, nowMs) {
+  const live = (claimLog || [])
+    .map((ts) => Date.parse(ts))
+    .filter((t) => Number.isFinite(t) && nowMs - t < DAY_MS)
+    .sort((a, b) => a - b);
+  return { count: live.length, freesAt: live.length ? live[0] + DAY_MS : null };
+}
+
+const fmtIst = (ms) =>
+  new Date(ms).toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }) + ' IST';
 
 function notifyBlocked(config, rec, project, now, reason) {
   if (now.getTime() - (rec.lastBlockedNotifyAt || 0) > BLOCKED_NOTIFY_COOLDOWN_MS) {
@@ -101,9 +179,9 @@ async function sumHeld(page, projectIds, preHeld) {
 }
 
 /**
- * Runs only when a poll saw availability on `project`. Every limit is checked
- * here BEFORE the mutation; state is persisted at each step so a crash cannot
- * lose a claim or reopen a limit.
+ * Runs only when a poll saw availability on `project`. The cheap gates run
+ * BEFORE the mutation; the portal's own limits are not second-guessed here.
+ * When the portal refuses a claim the log says so in plain words.
  *
  * @param {object}   a
  * @param {import('playwright').Page} a.page
@@ -122,6 +200,11 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   const ac = config.autoClaim;
   if (!ac || !ac.enabled) return 'disabled';
   if (!ac.projects.includes(project.id)) return 'not-configured';
+
+  // The dashboard's on/off switch. Read every time so a tap on the phone takes
+  // effect on the very next cycle; polling and alerts carry on regardless.
+  const pause = await readPause();
+  if (pause.paused) return 'paused';
 
   const now = new Date();
   state.claims[project.id] ||= { lastBlockedNotifyAt: 0 };
@@ -145,27 +228,35 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     return notifyBlocked(config, rec, project, now, `outside active hours ${ac.activeHours.start}-${ac.activeHours.end}`);
   }
 
+  // Standing off after the portal throttled or refused the last volley outright.
+  if (now.getTime() < cooldownUntil) {
+    return `cooldown ${Math.ceil((cooldownUntil - now.getTime()) / 1000)}s`;
+  }
+
   // Spacing — GLOBAL last attempt (any project, incl. failed / dry-run).
   const sinceSec = (now.getTime() - (state.lastClaimAttemptAt || 0)) / 1000;
   if (sinceSec < ac.minSecondsBetweenClaims) {
     return `spacing ${Math.round(sinceSec)}s/${ac.minSecondsBetweenClaims}s`;
   }
 
-  // Per-day cap — GLOBAL claim log.
+  // Optional local per-day ceiling (0 = off). The portal's real allowance is
+  // enforced by the portal; see the note logged after a failed volley.
   const today = claimsToday(state.claimLog, now);
-  if (today >= ac.maxClaimsPerDay) {
+  if (ac.maxClaimsPerDay > 0 && today >= ac.maxClaimsPerDay) {
     return notifyBlocked(config, rec, project, now, `daily cap ${today}/${ac.maxClaimsPerDay}`);
   }
 
-  // Concurrent cap — server-authoritative, summed across all projects.
-  // preHeld (the count checkProject just fetched for this project) is reused to
-  // avoid a duplicate request; other projects are still read fresh.
+  // Held count — server-authoritative, summed across all projects. Needed to
+  // tell new tasks from our own bounced ones, so an unreadable count still
+  // stands the claim down. preHeld (the count checkProject just fetched) is
+  // reused to avoid a duplicate request.
   const before = await sumHeld(page, allProjectIds, preHeld);
   if (!before.ok) {
     log('autoclaim: a claimed-count read failed, not claiming', Object.values(before.perProject).map((c) => c.status));
     return 'claimed-count-unavailable';
   }
-  if (before.held >= ac.maxConcurrentClaimed) {
+  // Optional local concurrent ceiling (0 = off).
+  if (ac.maxConcurrentClaimed > 0 && before.held >= ac.maxConcurrentClaimed) {
     return notifyBlocked(config, rec, project, now, `holding ${before.held}/${ac.maxConcurrentClaimed}`);
   }
   const beforeThis = before.perProject[project.id]?.activeCount ?? null;
@@ -190,19 +281,13 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     await saveState(state);
     await sendTelegram(
       config,
-      `🔸 <b>${escapeHtml(project.name)}</b> DRY RUN: task available, all limits OK, would auto-claim now (holding ${before.held}/${ac.maxConcurrentClaimed}, ${today}/${ac.maxClaimsPerDay} today).\n${tasksPageUrl(project.id)}`,
+      `🔸 <b>${escapeHtml(project.name)}</b> DRY RUN: task available, all limits OK, would auto-claim now (holding ${before.held}${ac.maxConcurrentClaimed > 0 ? '/' + ac.maxConcurrentClaimed : ''}, ${today}${ac.maxClaimsPerDay > 0 ? '/' + ac.maxClaimsPerDay : ''} today).\n${tasksPageUrl(project.id)}`,
     ).catch((e) => log('dryrun notify failed', String(e)));
     log(`autoclaim DRY RUN on ${project.name}`);
     return 'dry-run';
   }
 
-  // WRITE-AHEAD: record + persist the attempt BEFORE the mutation. If the
-  // claim call then crashes or its response is lost, the worst case is that
-  // spacing is over-counted (safe), never under-counted.
-  state.lastClaimAttemptAt = now.getTime();
-  await saveState(state);
-
-  // Pick a SPECIFIC task: one the portal listed as claimable that we do not
+  // Pick SPECIFIC tasks: ones the portal listed as claimable that we do not
   // already hold. claimNextTask cannot be steered, and once any of your tasks is
   // flagged for rework it answers every call with that task instead of reaching
   // the open queue — which is how 50 available tasks produced 310 "re-affirmed
@@ -226,11 +311,22 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     );
   }
 
+  // WRITE-AHEAD: record the attempt BEFORE the mutation. If the claim call then
+  // crashes or its response is lost, the worst case is that spacing is
+  // over-counted (safe), never under-counted. The disk write itself is NOT
+  // waited for before firing: the volley and the fsync run side by side, and
+  // both are complete before this function returns.
+  state.lastClaimAttemptAt = now.getTime();
+  const writeAhead = saveState(state).catch((e) => log('saveState failed', String(e)));
+
   let res;
   let tried = 0;
   let wins = [];
   let lostCount = 0;
+  let throttledCount = 0;
+  let refusedCount = 0;
   let errCount = 0;
+  const said = new Map(); // distinct server messages among the non-won, non-lost posts
   try {
     if (targeted) {
       // Fire the whole volley AT ONCE.
@@ -241,14 +337,13 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       // the same order, the picks are shuffled so we are not all fighting over
       // its head.
       //
-      // Every win is a genuine claim, so the volley is sized by how many we are
-      // actually allowed to take: free concurrent slots, remaining daily
-      // headroom, and candidates we do not already hold.
-      const room = Math.max(
-        0,
-        Math.min(ac.maxConcurrentClaimed - before.held, ac.maxClaimsPerDay - today),
-      );
-      const n = Math.max(1, Math.min(targets.length, room, MAX_CLAIM_ATTEMPTS));
+      // Sized by the configured volley, any local ceilings still switched on,
+      // and what the claim endpoint's throttle let through last time.
+      const volleySize = Math.min(MAX_VOLLEY, Number(ac.volleySize) > 0 ? Number(ac.volleySize) : 6);
+      const concurrentRoom = ac.maxConcurrentClaimed > 0 ? ac.maxConcurrentClaimed - before.held : Infinity;
+      const dailyRoom = ac.maxClaimsPerDay > 0 ? ac.maxClaimsPerDay - today : Infinity;
+      const room = Math.max(0, Math.min(concurrentRoom, dailyRoom));
+      const n = Math.max(1, Math.min(targets.length, room, volleySize, volleyCapAdaptive ?? Infinity));
       const picks = shuffled(targets).slice(0, n);
       tried = picks.length;
 
@@ -260,18 +355,59 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
           })),
         ),
       );
-      wins = results.filter((r) => r.serverConfirmed && !lostTheRace(r));
-      lostCount = results.filter(lostTheRace).length;
-      errCount = results.filter((r) => !lostTheRace(r) && !r.serverConfirmed).length;
-      res = wins[0] || results.find((r) => !lostTheRace(r)) || results[0];
+      const kinds = results.map(classifyClaimResult);
+      wins = results.filter((_, i) => kinds[i] === 'won');
+      lostCount = kinds.filter((k) => k === 'lost').length;
+      throttledCount = kinds.filter((k) => k === 'throttled').length;
+      refusedCount = kinds.filter((k) => k === 'refused').length;
+      errCount = kinds.filter((k) => k === 'error').length;
+      results.forEach((r, i) => {
+        if (kinds[i] === 'won' || kinds[i] === 'lost') return;
+        const key = String(r.error || `HTTP ${r.status}`).slice(0, 160);
+        said.set(key, (said.get(key) || 0) + 1);
+      });
+      res =
+        wins[0] ||
+        results.find((_, i) => kinds[i] === 'refused') ||
+        results.find((_, i) => kinds[i] !== 'lost') ||
+        results[0];
+
       if (tried > 1) {
+        const parts = [`${wins.length} won`, `${lostCount} lost to other fellows`];
+        if (throttledCount) parts.push(`${throttledCount} throttled (429)`);
+        if (refusedCount) parts.push(`${refusedCount} refused by the portal`);
+        if (errCount) parts.push(`${errCount} server error(s)`);
+        log(`autoclaim: volley of ${tried} on ${project.name} — ${parts.join(', ')}`);
+      }
+      if (said.size) {
         log(
-          `autoclaim: volley of ${tried} on ${project.name} — ${wins.length} won, ` +
-            `${lostCount} lost to other fellows${errCount ? `, ${errCount} server error(s)` : ''}`,
+          'autoclaim: the portal said: ' +
+            [...said.entries()].map(([m, c]) => `"${m}"${c > 1 ? ` x${c}` : ''}`).join(', '),
         );
+      }
+
+      // Adapt to the claim endpoint's throttle.
+      if (throttledCount > 0) {
+        const through = wins.length + lostCount + refusedCount;
+        if (through > 0) {
+          volleyCapAdaptive = Math.max(1, Math.min(through, volleyCapAdaptive ?? Infinity));
+          throttleBackoffMs = 0;
+          log(
+            `autoclaim: ${throttledCount} of ${tried} posts throttled — volleys sized ${volleyCapAdaptive} for the rest of this window`,
+          );
+        } else {
+          throttleBackoffMs = throttleBackoffMs
+            ? Math.min(THROTTLE_BACKOFF_MAX_MS, throttleBackoffMs * 2)
+            : THROTTLE_BACKOFF_FIRST_MS;
+          cooldownUntil = Date.now() + throttleBackoffMs;
+          log(`autoclaim: every post throttled — standing off ${throttleBackoffMs / 1000}s before the next volley`);
+        }
+      } else {
+        throttleBackoffMs = 0;
       }
     } else {
       res = await claimNextTask(page, project.id);
+      tried = 1;
     }
   } catch (e) {
     res = {
@@ -285,10 +421,11 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       raw: '',
     };
   }
+  await writeAhead;
 
   // RECONCILE against server truth: did THIS project's held count actually rise?
-  // A volley where every single attempt lost its race cannot have changed
-  // anything, so skip the read and spend that request on the next volley.
+  // A volley where nothing came back as ours cannot have changed anything, so
+  // skip the read and spend that request on the next volley.
   let afterThis = null;
   if (targeted && wins.length === 0) {
     afterThis = beforeThis;
@@ -302,7 +439,6 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   const confirmable = afterThis != null && beforeThis != null;
-  const countRose = confirmable && afterThis > beforeThis;
 
   // task.claimNextTask returns status:"claimed" even when it is just
   // re-affirming a task you already hold (one bounced back for a fix). So the
@@ -336,24 +472,25 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       `autoclaim: re-affirmed existing task ${res.claimedId} on ${project.name} ` +
         `(status ${res.claimedTaskStatus || '?'}, held-before=${beforeIds.has(res.claimedId)}) — not a new claim`,
     );
-    // 'needs-fix' means a task of yours is genuinely flagged for rework (worth a
-    // rare reminder); plain 'already-held' is just the server re-handing you a
-    // task you already have (silent).
     return reworkStatus ? 'needs-fix' : 'already-held';
   }
 
   if (claimed) {
     const n = Math.max(1, gained);
-    // One ledger entry per task actually gained, so the daily cap stays honest
+    const in24hBefore = trailing24h(state.claimLog, now.getTime()).count;
+    // One ledger entry per task actually gained, so the ledger stays honest
     // when a single volley wins several at once.
     state.claimLog = [...(state.claimLog || []), ...Array.from({ length: n }, () => now.toISOString())].slice(-300);
     await saveState(state);
     const ids = (wins.length ? wins : [res]).map((r) => r.claimedId).filter(Boolean);
     const link = ids.length === 1 ? claimedTaskUrl(ids[0]) : tasksPageUrl(project.id);
     const holding = before.held + n;
+    const holdingTxt = `holding ${holding}${ac.maxConcurrentClaimed > 0 ? '/' + ac.maxConcurrentClaimed : ''}`;
+    const dayTxt =
+      ac.maxClaimsPerDay > 0 ? `Today ${today + n}/${ac.maxClaimsPerDay}` : `${in24hBefore + n} in the last 24h`;
     await sendTelegram(
       config,
-      `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed ${n === 1 ? 'a task' : n + ' tasks'}.\nToday ${today + n}/${ac.maxClaimsPerDay} · holding ${holding}/${ac.maxConcurrentClaimed}\n${link}`,
+      `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed ${n === 1 ? 'a task' : n + ' tasks'}.\n${dayTxt} · ${holdingTxt}\n${link}`,
     ).catch((e) => log('claim-ok notify failed', String(e)));
     log(
       `autoclaim: claimed ${n} [${ids.map((i) => String(i).slice(0, 8)).join(' ')}] on ${project.name} ` +
@@ -364,6 +501,20 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   await saveState(state); // lastClaimAttemptAt already advanced; nothing else changed
+
+  // Nothing won. If the trailing-24h tally has reached what the portal is
+  // believed to allow, say so — once — so a run of failures reads as what it
+  // probably is rather than as bad luck. Nothing is blocked locally.
+  const allowance = Number(ac.allowancePer24h ?? 10);
+  const t24 = trailing24h(state.claimLog, now.getTime());
+  if (allowance > 0 && t24.count >= allowance && now.getTime() - lastHintAt > HINT_COOLDOWN_MS) {
+    lastHintAt = now.getTime();
+    log(
+      `autoclaim: note — ${t24.count} claims in the trailing 24h, and the portal is believed to allow ${allowance}/24h. ` +
+        `If claims keep failing, that is probably why; the oldest ages out at ${fmtIst(t24.freesAt)}. Nothing is blocked locally.`,
+    );
+  }
+
   if (!confirmable) {
     // The claim call errored or its response was lost AND we could not re-read
     // the server count. It may or may not have gone through.
@@ -374,19 +525,37 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     log(`autoclaim: UNCERTAIN on ${project.name} (HTTP ${res.status}, reconcile failed)`, res.raw || '');
     return `uncertain:${res.status}`;
   }
+
+  // The portal refused on its own rules. That is the server's verdict on OUR
+  // account, not on the task, so it applies to every task in this window.
+  if (refusedCount > 0 || classifyClaimResult(res) === 'refused') {
+    cooldownUntil = Date.now() + REFUSED_COOLDOWN_MS;
+    log(
+      `autoclaim: the portal REFUSED ${refusedCount || 1} claim(s) on ${project.name}: "${String(res.error || '').slice(0, 200)}" ` +
+        `(HTTP ${res.status}) — this is the portal's own limit talking, not a race. Standing off ${REFUSED_COOLDOWN_MS / 1000}s.`,
+    );
+    return 'refused';
+  }
+
   // Losing every race is normal during a busy surge and is not a fault worth a
   // Telegram alert every couple of seconds — the availability ping already told
   // the user tasks are up. Log it and move on.
-  //
-  // A volley that lost races AND caught a stray error is still, honestly, a lost
-  // race: one flaky response among six does not outrank five confirmed
-  // collisions, and reporting it as a server failure sent a false alarm.
-  if (lostTheRace(res) || lostCount > 0) {
+  if (lostCount > 0 || lostTheRace(res)) {
+    const extras = [];
+    if (throttledCount) extras.push(`${throttledCount} throttled`);
+    if (errCount) extras.push(`${errCount} server error(s)`);
     log(
-      `autoclaim: lost ${lostCount}/${tried} race(s) on ${project.name} — other fellows claimed those tasks first` +
-        (errCount ? ` (plus ${errCount} server error(s))` : ''),
+      `autoclaim: lost ${lostCount || 1}/${tried || 1} race(s) on ${project.name} — other fellows claimed those tasks first` +
+        (extras.length ? ` (plus ${extras.join(', ')})` : ''),
     );
     return 'lost-race';
+  }
+
+  // Every post was throttled by the claim endpoint. Not a verdict on anything;
+  // the stand-off above is already set, and the next cycle tries again.
+  if (throttledCount > 0 || classifyClaimResult(res) === 'throttled') {
+    log(`autoclaim: throttled on ${project.name} — ${throttledCount || 1}/${tried || 1} post(s) answered 429, nothing claimed`);
+    return 'throttled';
   }
 
   // 5xx and transport failures are transient, and while the board is hot we come

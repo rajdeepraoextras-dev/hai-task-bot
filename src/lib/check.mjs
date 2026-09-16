@@ -9,8 +9,10 @@ import {
   tasksPageUrl,
   taskKey,
   taskLabel,
+  getSelfProfileId,
 } from './hai.mjs';
-import { maybeAutoClaim } from './claim.mjs';
+import { maybeAutoClaim, resetVolleyAdaptation } from './claim.mjs';
+import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
 
 const SESSION_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
 const RENOTIFY_COOLDOWN_MS = 10 * 60 * 1000; // don't repeat the same "available" ping within 10 min
@@ -51,7 +53,16 @@ const HELD_REFRESH_MS = 12 * 1000;
 // cycle spends a third of the budget on bookkeeping instead of on claims, so
 // reuse a recent snapshot; the post-claim reconcile still keeps us honest.
 const HELD_HOT_REFRESH_MS = 15 * 1000;
+// Just before a predicted drop the held snapshot is refreshed early if it is
+// older than this, so it is guaranteed fresh at the instant the batch lands and
+// no read sits between seeing the tasks and firing at them.
+const PRE_DROP_WINDOW_MS = 9_000;
+const PRE_DROP_MIN_LEAD_MS = 1_500;
+const PRE_DROP_MAX_AGE_MS = 5_000;
 const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
+
+// task.claimTask needs the fellow's profile id; learned once, off the critical path.
+let profileWarmed = false;
 
 const notify = (config, text) =>
   sendTelegram(config, text).catch((e) => log('telegram send failed', String(e)));
@@ -76,7 +87,7 @@ function claimAlreadyMessaged(r) {
   return r === 'claimed' || r === 'dry-run' || /^(blocked:|no-claim:|uncertain:)/.test(r || '');
 }
 
-async function checkProject(page, config, project, state, allProjectIds, locked, summary) {
+async function checkProject(page, config, project, state, allProjectIds, locked, summary, nextDrop = null) {
   const res = await getClaimableTasks(page, project.id);
   const prev = state.projects[project.id] || { keys: [], count: 0 };
   const prevKeys = new Set(prev.keys || []);
@@ -103,7 +114,10 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   let heldIds = null;
   let heldCount = null; // the raw getClaimedCount result — reused by maybeAutoClaim
   const heldAge = Date.now() - (prev.held?.at || 0);
-  const heldStale = heldAge > (res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : HELD_REFRESH_MS);
+  const toDrop = nextDrop ? nextDrop - Date.now() : null;
+  const preDrop =
+    toDrop != null && toDrop > PRE_DROP_MIN_LEAD_MS && toDrop < PRE_DROP_WINDOW_MS && heldAge > PRE_DROP_MAX_AGE_MS;
+  const heldStale = preDrop || heldAge > (res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : HELD_REFRESH_MS);
   if (heldStale) {
     try {
       heldCount = await getClaimedCount(page, project.id);
@@ -157,6 +171,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     !/^blocked:/.test(claimResult) &&
     claimResult !== 'needs-fix' &&
     claimResult !== 'already-held' &&
+    claimResult !== 'paused' &&
     claimResult !== 'disabled' &&
     claimResult !== 'not-configured'
   ) {
@@ -228,16 +243,29 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     if (!avail.windowStart) {
       avail.windowStart = nowMs;
       avail.peak = 0;
+      // A batch arriving is what the drop schedule is inferred from. Detection
+      // time is biased late by up to one poll gap, so the arrival is estimated
+      // as the midpoint between the last empty poll and this one: unbiased, and
+      // its error shrinks automatically as polling gets faster.
+      const lastEmptyAt = Number(avail.lastEmptyAt) || 0;
+      const at = lastEmptyAt && nowMs - lastEmptyAt < 60_000 ? (lastEmptyAt + nowMs) / 2 : nowMs;
+      state.dropLog = recordDrop(state.dropLog, at);
     }
     avail.peak = Math.max(avail.peak || 0, res.tasks.length);
     avail.lastAvailableAt = nowMs;
-  } else if (avail.windowStart) {
-    avail.windows = [
-      ...avail.windows,
-      { start: avail.windowStart, end: avail.lastAvailableAt || nowMs, peak: avail.peak || 0 },
-    ].slice(-MAX_WINDOWS);
-    avail.windowStart = 0;
-    avail.peak = 0;
+  } else {
+    avail.lastEmptyAt = nowMs;
+    if (avail.windowStart) {
+      avail.windows = [
+        ...avail.windows,
+        { start: avail.windowStart, end: avail.lastAvailableAt || nowMs, peak: avail.peak || 0 },
+      ].slice(-MAX_WINDOWS);
+      avail.windowStart = 0;
+      avail.peak = 0;
+      // The window closed: whatever the portal's throttle taught the volley
+      // sizing during it does not carry over to the next batch.
+      resetVolleyAdaptation();
+    }
   }
 
   state.projects[project.id] = {
@@ -338,9 +366,24 @@ export async function runCheck(page, config, locked = false) {
     // overwrite that invalidation and keep trusting a dead session.
     authOkUntil = Date.now() + AUTH_TTL_MS;
 
+    // Learn the fellow's profile id now, in the background, rather than on the
+    // first claim of the first drop. Memoised inside hai.mjs once it succeeds.
+    if (!profileWarmed) {
+      profileWarmed = true;
+      getSelfProfileId(page).catch(() => {
+        profileWarmed = false;
+      });
+    }
+
+    // The drop grid inferred from every batch seen so far. The watch loop aims
+    // its polling at it, and checkProject uses it to pre-warm the held snapshot.
+    const schedule = inferSchedule(state.dropLog || []);
+    summary.schedule = schedule;
+    const nextDrop = nextDropAt(schedule, Date.now());
+
     for (const project of config.projects) {
       try {
-        await checkProject(page, config, project, state, allProjectIds, locked, summary);
+        await checkProject(page, config, project, state, allProjectIds, locked, summary, nextDrop);
       } catch (e) {
         summary.projects[project.name] = { error: String(e).slice(0, 140) };
         log(`project ${project.name} failed`, String(e?.stack || e));

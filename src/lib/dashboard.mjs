@@ -126,6 +126,9 @@ export async function buildStatus(config) {
           dryRun: config.autoClaim.dryRun,
           maxClaimsPerDay: config.autoClaim.maxClaimsPerDay,
           maxConcurrentClaimed: config.autoClaim.maxConcurrentClaimed,
+          allowancePer24h: config.autoClaim.allowancePer24h ?? null,
+          volleySize: config.autoClaim.volleySize ?? null,
+          strikePolling: config.autoClaim.strikePolling !== false,
           minSecondsBetweenClaims: config.autoClaim.minSecondsBetweenClaims,
           activeHours: config.autoClaim.activeHours,
           projects: config.autoClaim.projects,
@@ -166,7 +169,7 @@ export async function buildStatus(config) {
       today: (byDay[today] || []).length,
       last24h: claimLog.filter((i) => hrsAgo(now, Date.parse(i), 24)).length,
       last7d: claimLog.filter((i) => hrsAgo(now, Date.parse(i), 24 * 7)).length,
-      remainingToday: Number.isFinite(cap) ? Math.max(0, cap - (byDay[today] || []).length) : null,
+      remainingToday: Number.isFinite(cap) && cap > 0 ? Math.max(0, cap - (byDay[today] || []).length) : null,
       byDay: Object.entries(byDay)
         .sort((a, b) => (a[0] < b[0] ? 1 : -1))
         .slice(0, 30)
@@ -194,11 +197,18 @@ export async function buildStatus(config) {
     // is the number that decides whether a claim can succeed at all.
     const inWindow = claimLog.filter((i) => now - Date.parse(i) < CLAIM_WINDOW_MS).length;
     const freesAt = nextSlotFreesAt(claimLog, new Date(now));
-    const claimCap = out.config?.autoClaim?.maxClaimsPerDay ?? null;
+    // What the portal is believed to allow per rolling 24h (informational;
+    // nothing is gated on it locally). A local per-day gate, if one is set at
+    // all, is reported separately.
+    const allowanceRaw = Number(out.config?.autoClaim?.allowancePer24h);
+    const claimCap = Number.isFinite(allowanceRaw) && allowanceRaw > 0 ? allowanceRaw : null;
+    const localDailyCap =
+      Number(out.config?.autoClaim?.maxClaimsPerDay) > 0 ? Number(out.config.autoClaim.maxClaimsPerDay) : null;
     // Two independent ceilings: 10 claims per rolling 24h, and 10 held at once.
     // Submitting a task frees a concurrent slot but NOT a 24h claim slot, so
     // either one alone can stop a claim and both need showing.
-    const concurrentCap = out.config?.autoClaim?.maxConcurrentClaimed ?? null;
+    const concurrentCap =
+      Number(out.config?.autoClaim?.maxConcurrentClaimed) > 0 ? Number(out.config.autoClaim.maxConcurrentClaimed) : null;
     // Read from `state`, not `out.projects`: this block runs before out.projects
     // is built, so reducing over it silently yielded zero - the panel reported
     // "0 held, blind claim ready" while a rework task was in fact held and
@@ -218,6 +228,9 @@ export async function buildStatus(config) {
       atConcurrentCap: concurrentCap != null && heldNow >= concurrentCap,
       nextSlotAt: freesAt,
       nextSlotInSec: freesAt ? Math.max(0, Math.round((freesAt - now) / 1000)) : null,
+      // Local gates: null means switched off (the portal decides).
+      localDailyCap,
+      localConcurrentCap: concurrentCap,
     };
 
     out.lastClaimAttemptAt = state.lastClaimAttemptAt || 0;
@@ -313,9 +326,10 @@ export async function buildStatus(config) {
                 };
               }),
               reworkCount: (held.reworkIds || []).length,
-              freeSlots: Number.isFinite(out.config.autoClaim?.maxConcurrentClaimed)
-                ? Math.max(0, out.config.autoClaim.maxConcurrentClaimed - held.count)
-                : null,
+              freeSlots:
+                Number(out.config.autoClaim?.maxConcurrentClaimed) > 0
+                  ? Math.max(0, out.config.autoClaim.maxConcurrentClaimed - held.count)
+                  : null,
             }
           : null,
       };
@@ -476,6 +490,7 @@ export function startDashboard(config) {
   const host = config?.dashboardHost || '127.0.0.1';
   const token = config?.dashboardToken || '';
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const allowOrigins = Array.isArray(config?.dashboardAllowOrigins) ? config.dashboardAllowOrigins : [];
 
   if (!loopback && !token) {
     log(`dashboard: REFUSING to bind ${host}:${port} with no dashboardToken set — staying on 127.0.0.1`);
@@ -486,13 +501,40 @@ export function startDashboard(config) {
     try {
       const url = new URL(req.url, 'http://localhost');
 
-      if (token && !safeEq(presentedToken(req, url), token)) {
-        res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(LOGIN_PAGE);
+      // Cross-origin access for the GitHub Pages copy of the dashboard. Only
+      // origins named in config get the headers, and the token is still
+      // required on every request; the preflight itself carries no token.
+      const origin = String(req.headers.origin || '');
+      const corsOk = Boolean(origin) && allowOrigins.includes(origin);
+      const cors = corsOk
+        ? {
+            'access-control-allow-origin': origin,
+            'access-control-allow-headers': 'x-dash-token, content-type',
+            'access-control-allow-methods': 'GET, POST, OPTIONS',
+            'access-control-max-age': '600',
+            vary: 'origin',
+          }
+        : {};
+      if (req.method === 'OPTIONS') {
+        res.writeHead(corsOk ? 204 : 403, cors);
+        res.end();
         return;
       }
 
-      const headers = { 'cache-control': 'no-store' };
+      if (token && !safeEq(presentedToken(req, url), token)) {
+        // JSON for API callers (the Pages copy reads the status code); the
+        // token prompt for a browser landing on the page itself.
+        if (url.pathname.startsWith('/api/')) {
+          res.writeHead(401, { ...cors, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end('{"error":"unauthorized"}');
+        } else {
+          res.writeHead(401, { ...cors, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(LOGIN_PAGE);
+        }
+        return;
+      }
+
+      const headers = { 'cache-control': 'no-store', ...cors };
       // A correct ?k= gets remembered so refreshes and the API calls work.
       if (token && url.searchParams.get('k')) {
         headers['set-cookie'] =
