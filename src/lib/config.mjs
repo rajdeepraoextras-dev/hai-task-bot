@@ -152,6 +152,14 @@ function normalizeAutoClaim(raw, projects, problems) {
     volleySize: num(ac.volleySize, 6, 1, 10),
     // Poll at 400ms around each predicted drop once the grid is locked.
     strikePolling: ac.strikePolling !== false,
+    // Claim via task.claimNextTask at the predicted instant, without reading
+    // the board first. Halves the reaction, and is refused outright while any
+    // held task is in a fixing state (see claim.mjs). Off by default: it is
+    // the path that cost 50 tasks on 2026-09-10 when that guard did not exist.
+    blindClaim: ac.blindClaim === true,
+    // Speculative calls allowed per predicted drop. The endpoint grants about
+    // one a minute, so more than a couple is wasted.
+    maxStrikesPerWindow: num(ac.maxStrikesPerWindow, 2, 1, 6),
     minSecondsBetweenClaims: num(ac.minSecondsBetweenClaims, 120, 1, 86400),
     activeHours,
   };

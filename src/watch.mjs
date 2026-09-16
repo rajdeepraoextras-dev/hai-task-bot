@@ -1,13 +1,13 @@
 import { loadConfig } from './lib/config.mjs';
 import { launchContext } from './lib/browser.mjs';
 import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
-import { runCheck, maybeHeartbeat } from './lib/check.mjs';
+import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
 import { planGap } from './lib/strike.mjs';
-import { describeSchedule, nextDropAt } from './lib/schedule.mjs';
+import { describeSchedule, nextDropAt, msToNearestDrop } from './lib/schedule.mjs';
 import { pathToFileURL } from 'node:url';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -71,13 +71,69 @@ const run = async () => {
   let schedule = null; // the inferred drop grid, refreshed from every cycle's state
   let scheduleLocked = null; // last logged lock state, so the transition is logged once
   let armedFor = 0; // the drop instant the current strike window is aimed at
+  let strikes = 0; // blind claims fired at the current predicted drop
+  let strikeWindowId = null; // which drop those belong to
+  let strikesOff = false; // this window answered in a way more strikes cannot improve
 
   while (!stopping) {
     const started = Date.now();
     extraWaitMs = 0;
     try {
       if (lock.ok) await refreshClaimLock();
-      const summary = await runCheck(page, config, lock.ok);
+
+      // Reset the strike budget when a new predicted drop comes into view.
+      // Keyed on the NEAREST drop so it stays stable across the instant.
+      const toNearest = msToNearestDrop(schedule, Date.now());
+      const windowId = toNearest === null ? null : Math.round((Date.now() + toNearest) / 1000);
+      if (windowId !== strikeWindowId) {
+        strikeWindowId = windowId;
+        strikes = 0;
+        strikesOff = false;
+      }
+
+      // Inside the strike window, claim blind instead of reading the board.
+      // The listing runs behind live state, so reading first loses however
+      // fast the read is. Same one request per cycle, spent on a better
+      // endpoint. Only from the predicted instant onward: firing early spends
+      // the one-per-minute shot on an empty board.
+      const plan0 = planGap({
+        hot,
+        schedule,
+        idleGapMs: config.pollIntervalSeconds * 1000,
+        strikePolling: config.autoClaim.strikePolling !== false,
+      });
+      const atOrAfterDrop = (plan0.msToDrop ?? 0) <= 0;
+      const striking =
+        config.autoClaim.blindClaim &&
+        lock.ok &&
+        !strikesOff &&
+        strikes < config.autoClaim.maxStrikesPerWindow &&
+        plan0.tier === 'strike' &&
+        (atOrAfterDrop || hot);
+
+      let summary = null;
+      if (striking) {
+        strikes += 1;
+        const verdict = await strikeClaim(page, config, lock.ok);
+        if (verdict !== 'miss') {
+          await log(`strike ${strikes}/${config.autoClaim.maxStrikesPerWindow}: ${verdict}`);
+          // A win, a refusal or a cooldown all mean the remaining strikes in
+          // this window would achieve nothing.
+          if (verdict !== 'empty') strikesOff = true;
+        }
+        // A win still needs a normal cycle to reconcile the held list and
+        // notify. A miss falls through to one, which is what keeps this to a
+        // single request per cycle rather than two.
+        summary = verdict === 'claimed' || verdict === 'miss' ? await runCheck(page, config, lock.ok) : null;
+      } else {
+        summary = await runCheck(page, config, lock.ok);
+      }
+      if (!summary) {
+        // The strike spent this cycle's request. Sleep on the same plan.
+        const elapsedS = Date.now() - started;
+        await sleep(Math.max(plan0.floorMs, plan0.gapMs - elapsedS));
+        continue;
+      }
       hot = !!summary.hot;
       if (summary.schedule) schedule = summary.schedule;
       // The schedule object is bulky and constant between drops; keep it out of

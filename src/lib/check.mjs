@@ -12,7 +12,7 @@ import {
   getSelfProfileId,
   lastTimings,
 } from './hai.mjs';
-import { maybeAutoClaim, resetVolleyAdaptation } from './claim.mjs';
+import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation } from './claim.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
 
 const SESSION_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
@@ -410,6 +410,48 @@ export async function runCheck(page, config, locked = false) {
     return summary;
   } finally {
     // Always flush partial progress (unless the ledger was unreadable).
+    if (!state.loadFailed) await saveState(state).catch((e) => log('saveState failed', String(e)));
+  }
+}
+
+/**
+ * Fire a blind claim for the drop that is landing right now.
+ *
+ * Uses the held snapshot the pre-drop warm already fetched, so the whole thing
+ * costs ONE request - the claim - instead of the two a targeted claim needs.
+ * Returns 'miss' when nothing was attempted, so the caller falls through to a
+ * normal poll and the cycle still costs one request either way.
+ */
+export async function strikeClaim(page, config, locked = false) {
+  if (!config.autoClaim?.blindClaim) return 'miss';
+  const state = await loadState();
+  if (state.loadFailed) return 'miss';
+  let verdict = 'miss';
+  try {
+    for (const project of config.projects) {
+      if (!config.autoClaim.projects.includes(project.id)) continue;
+      const warm = state.projects[project.id]?.held;
+      // Deliberately strict: a stale snapshot cannot rule out the rework trap,
+      // and firing without ruling it out is the 2026-09-10 incident.
+      const fresh = warm && Date.now() - (warm.at || 0) < HELD_HOT_REFRESH_MS;
+      const preHeld = fresh
+        ? {
+            [project.id]: {
+              status: 200,
+              activeCount: warm.count,
+              activeIds: warm.ids || [],
+              reworkIds: warm.reworkIds || [],
+              tasks: warm.tasks || [],
+              cached: true,
+            },
+          }
+        : undefined;
+      const v = await maybeBlindClaim({ page, config, project, state, locked, preHeld });
+      if (v !== 'miss') verdict = v;
+      if (v === 'claimed') break;
+    }
+    return verdict;
+  } finally {
     if (!state.loadFailed) await saveState(state).catch((e) => log('saveState failed', String(e)));
   }
 }

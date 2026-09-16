@@ -124,6 +124,149 @@ export function claimTuning() {
   return { cooldownUntil, throttleBackoffMs, volleyCapAdaptive, knownTakenIds: deadIds.size };
 }
 
+/**
+ * How long the portal wants us to wait before calling claimNextTask again.
+ *
+ * It says so in words - "Please wait 52 seconds before checking for tasks
+ * again." - and on a 429 it carries retryAfterSeconds. Honour whichever it
+ * gave, because hammering through the cooldown is how 311 attempts produced
+ * one claim on 2026-09-10.
+ */
+export function cooldownMsFrom(res) {
+  const raw = `${res?.error || ''} ${res?.raw || ''}`;
+  const words = /wait\s+(\d+)\s*seconds?/i.exec(raw);
+  if (words) return (Number(words[1]) + 1) * 1000;
+  const retry = /"retryAfterSeconds"\s*:\s*(\d+)/.exec(raw);
+  if (retry) return (Number(retry[1]) + 1) * 1000;
+  return 60_000;
+}
+
+/**
+ * Claim at the predicted drop instant WITHOUT reading the board.
+ *
+ * Costs one request rather than two, which is the whole point: the listing is
+ * half our reaction time and it is stale when it arrives. Returns 'miss' when
+ * nothing was attempted, so the caller can fall through to a normal poll.
+ *
+ * @param {object} a
+ * @param {object} a.preHeld  the warm held snapshot, so this costs ONE request.
+ *   Required: without a fresh view of what we hold we cannot tell whether
+ *   claimNextTask would hand back one of our own rework tasks.
+ */
+export async function maybeBlindClaim({ page, config, project, state, locked, preHeld }) {
+  const ac = config.autoClaim;
+  if (!ac?.enabled || !ac.blindClaim) return 'miss';
+  if (!ac.projects.includes(project.id)) return 'miss';
+  if (!locked) return 'miss';
+  if (state.loadFailed) return 'miss';
+
+  const pause = await readPause();
+  if (pause.paused) return 'miss';
+
+  const now = new Date();
+  const nowMs = now.getTime();
+  if (!withinActiveHours(ac, now)) return 'miss';
+  if (nowMs < cooldownUntil) return 'miss';
+
+  // claimNextTask's own cooldown, which it tells us about in words.
+  const okAt = Number(state.claimNextOkAt) || 0;
+  if (nowMs < okAt) return 'miss';
+
+  const sinceSec = (nowMs - (state.lastClaimAttemptAt || 0)) / 1000;
+  if (sinceSec < ac.minSecondsBetweenClaims) return 'miss';
+
+  if (ac.maxClaimsPerDay > 0 && claimsToday(state.claimLog, now) >= ac.maxClaimsPerDay) return 'miss';
+
+  // THE GUARD. claimNextTask means "give me my next task", not "give me a new
+  // one". While anything we hold is in a fixing state the server answers with
+  // that task every single time, looking like success each time.
+  const held = preHeld?.[project.id];
+  if (!held || held.activeCount == null) {
+    log(`blind: no fresh held snapshot for ${project.name} — not firing an untargeted claim`);
+    return 'miss';
+  }
+  const rework = held.reworkIds || [];
+  if (rework.length) {
+    log(
+      `blind: refusing untargeted claim on ${project.name} — holding ${rework.length} task(s) in a fixing ` +
+        `state (${rework.map((i) => String(i).slice(0, 8)).join(' ')}), which claimNextTask would return ` +
+        `instead of a new task. Submit them to re-enable it.`,
+    );
+    return 'rework-would-trap';
+  }
+  if (ac.maxConcurrentClaimed > 0 && held.activeCount >= ac.maxConcurrentClaimed) return 'miss';
+
+  const beforeIds = new Set(held.activeIds || []);
+  const beforeCount = held.activeCount;
+
+  // WRITE-AHEAD, as on the targeted path: over-count spacing rather than risk
+  // under-counting it. Not awaited before firing.
+  state.lastClaimAttemptAt = nowMs;
+  const writeAhead = saveState(state).catch((e) => log('saveState failed', String(e)));
+
+  let res;
+  const t0 = Date.now();
+  try {
+    res = await claimNextTask(page, project.id);
+  } catch (e) {
+    res = {
+      status: 0, ok: false, serverConfirmed: false, claimedId: null,
+      claimedTaskStatus: null, link: null, error: String(e).slice(0, 200), raw: '',
+    };
+  }
+  const ms = Date.now() - t0;
+  await writeAhead;
+
+  // The portal pacing us. Record the wait it asked for; this is not a fault.
+  if (res.status === 429 || /THROTTLED|TOO_MANY_REQUESTS/i.test(String(res.error || ''))) {
+    state.claimNextOkAt = nowMs + cooldownMsFrom(res);
+    await saveState(state).catch(() => {});
+    log(`blind: throttled on ${project.name} in ${ms}ms — holding off ${Math.round(cooldownMsFrom(res) / 1000)}s`);
+    return 'throttled';
+  }
+  if (/wait\s+\d+\s*seconds?/i.test(`${res.error || ''} ${res.raw || ''}`)) {
+    state.claimNextOkAt = nowMs + cooldownMsFrom(res);
+    await saveState(state).catch(() => {});
+    log(`blind: on cooldown for ${project.name} in ${ms}ms — the portal asked for ${Math.round(cooldownMsFrom(res) / 1000)}s`);
+    return 'cooldown';
+  }
+
+  // Did it hand back one of ours? A rework task coming back is the trap firing
+  // despite the guard, which means the snapshot was wrong - say so loudly.
+  const reworkStatus =
+    typeof res.claimedTaskStatus === 'string' && /fix|revis|rework|redo|needs|reopen/i.test(res.claimedTaskStatus);
+  const idIsNew = res.claimedId && !beforeIds.has(res.claimedId);
+
+  if (res.serverConfirmed && idIsNew && !reworkStatus) {
+    state.claimLog = [...(state.claimLog || []), now.toISOString()].slice(-300);
+    await saveState(state);
+    log(
+      `blind: CLAIMED ${String(res.claimedId).slice(0, 8)} on ${project.name} in ${ms}ms ` +
+        `via claimNextTask, without reading the board (held ${beforeCount} -> ${beforeCount + 1})`,
+    );
+    await sendTelegram(
+      config,
+      `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed a task (blind, ${ms}ms).\n${claimedTaskUrl(res.claimedId)}`,
+    ).catch((e) => log('claim-ok notify failed', String(e)));
+    return 'claimed';
+  }
+  if (res.serverConfirmed && (!idIsNew || reworkStatus)) {
+    state.claimNextOkAt = nowMs + 60_000;
+    await saveState(state).catch(() => {});
+    log(
+      `blind: the server re-handed us ${String(res.claimedId).slice(0, 8)} (status ${res.claimedTaskStatus || '?'}) ` +
+        `on ${project.name} — not a new task. Standing the blind path down for 60s.`,
+    );
+    return 'reaffirmed';
+  }
+
+  // An empty queue is the normal answer when we fire and nothing has landed.
+  // It still spends the shot, which is why the caller only fires at or after
+  // the predicted instant.
+  log(`blind: nothing to take on ${project.name} in ${ms}ms (HTTP ${res.status})`);
+  return 'empty';
+}
+
 function toMinutes(hhmm) {
   const [h, m] = String(hhmm).split(':').map(Number);
   return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
