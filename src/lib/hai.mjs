@@ -57,6 +57,17 @@ export function requestBudget() {
   };
 }
 
+// Hard deadlines for the in-page requests.
+//
+// A poll that has not answered within three seconds has already missed the
+// moment it was polling for, so abandoning it and firing a fresh one beats
+// waiting on a dead socket. Claims get longer: aborting one the server may have
+// processed creates an ambiguity the reconcile then has to resolve, and a claim
+// taking six seconds has lost its race regardless.
+const POLL_TIMEOUT_MS = 3_000;
+const CLAIM_TIMEOUT_MS = 6_000;
+const AUTH_TIMEOUT_MS = 5_000;
+
 const PROJECTS_URL = 'https://ai.joinhandshake.com/fellow/projects';
 const TRPC = 'https://ai.joinhandshake.com/api/trpc';
 
@@ -109,18 +120,30 @@ export async function checkAuth(page, { afterNavigation = false } = {}) {
   }
 
   await budget();
-  return page.evaluate(async (base) => {
-    try {
-      const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
-      const r = await fetch(`${base}/profile.getSelf?batch=1&input=${input}`, { credentials: 'include' });
-      const text = await r.text();
-      if (r.ok && /"result"/.test(text)) return 'ok';
-      if (r.status === 401 || r.status === 403 || /UNAUTHORIZED/.test(text)) return 'expired';
-      return 'unknown';
-    } catch {
-      return 'unknown';
-    }
-  }, TRPC);
+  return page.evaluate(
+    async ({ base, timeoutMs }) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
+        const r = await fetch(`${base}/profile.getSelf?batch=1&input=${input}`, {
+          credentials: 'include',
+          signal: ctl.signal,
+        });
+        const text = await r.text();
+        if (r.ok && /"result"/.test(text)) return 'ok';
+        if (r.status === 401 || r.status === 403 || /UNAUTHORIZED/.test(text)) return 'expired';
+        return 'unknown';
+      } catch {
+        // Includes the abort. A timed-out auth check is inconclusive, never
+        // "expired": convicting the session here would trigger a re-login loop.
+        return 'unknown';
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { base: TRPC, timeoutMs: AUTH_TIMEOUT_MS },
+  );
 }
 
 /** Convenience boolean used by the login script. */
@@ -138,18 +161,23 @@ export async function isAuthenticated(page) {
 export async function getClaimableTasks(page, projectId) {
   await budget();
   return page.evaluate(
-    async ({ base, projectId }) => {
+    async ({ base, projectId, timeoutMs }) => {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
       let r;
       let text;
       try {
         r = await fetch(`${base}/task.getAllClaimableTasksForFellow?batch=1&input=${input}`, {
           credentials: 'include',
           headers: { 'x-trpc-source': 'hai-task-bot' },
+          signal: ctl.signal,
         });
         text = await r.text();
       } catch (e) {
         return { status: 0, hasClaimable: false, tasks: [], retryAfterSeconds: 0, raw: String(e).slice(0, 200) };
+      } finally {
+        clearTimeout(timer);
       }
 
       let value;
@@ -170,7 +198,7 @@ export async function getClaimableTasks(page, projectId) {
         raw: r.status === 200 ? undefined : `${r.status} ${text}`.slice(0, 400),
       };
     },
-    { base: TRPC, projectId },
+    { base: TRPC, projectId, timeoutMs: POLL_TIMEOUT_MS },
   );
 }
 
@@ -187,18 +215,25 @@ export async function getClaimableTasks(page, projectId) {
 export async function getClaimedCount(page, projectId) {
   await budget();
   return page.evaluate(
-    async ({ base, projectId }) => {
+    async ({ base, projectId, timeoutMs }) => {
       const input = encodeURIComponent(JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }));
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
       let r;
       let text;
       try {
         r = await fetch(`${base}/task.listClaimedTasksForFellow?batch=1&input=${input}`, {
           credentials: 'include',
           headers: { 'x-trpc-source': 'hai-task-bot' },
+          signal: ctl.signal,
         });
         text = await r.text();
       } catch (e) {
+        // activeCount stays null, which callers must read as "unknown, do not
+        // claim". A timed-out read must never look like "you hold nothing".
         return { status: 0, activeCount: null, activeIds: [], raw: String(e).slice(0, 200) };
+      } finally {
+        clearTimeout(timer);
       }
 
       const fail = () => ({ status: r.status, activeCount: null, activeIds: [], raw: text.slice(0, 300) });
@@ -267,7 +302,7 @@ export async function getClaimedCount(page, projectId) {
         raw: undefined,
       };
     },
-    { base: TRPC, projectId },
+    { base: TRPC, projectId, timeoutMs: POLL_TIMEOUT_MS },
   );
 }
 
@@ -280,19 +315,27 @@ let cachedProfileId = null;
 export async function getSelfProfileId(page) {
   if (cachedProfileId) return cachedProfileId;
   await budget();
-  const id = await page.evaluate(async (base) => {
-    try {
-      const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
-      const r = await fetch(`${base}/profile.getSelf?batch=1&input=${input}`, {
-        credentials: 'include',
-        headers: { 'x-trpc-source': 'hai-task-bot' },
-      });
-      const j = JSON.parse(await r.text())?.[0]?.result?.data?.json;
-      return j?.profile?.id ?? null;
-    } catch {
-      return null;
-    }
-  }, TRPC);
+  const id = await page.evaluate(
+    async ({ base, timeoutMs }) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      try {
+        const input = encodeURIComponent(JSON.stringify({ '0': { json: {} } }));
+        const r = await fetch(`${base}/profile.getSelf?batch=1&input=${input}`, {
+          credentials: 'include',
+          headers: { 'x-trpc-source': 'hai-task-bot' },
+          signal: ctl.signal,
+        });
+        const j = JSON.parse(await r.text())?.[0]?.result?.data?.json;
+        return j?.profile?.id ?? null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { base: TRPC, timeoutMs: AUTH_TIMEOUT_MS },
+  );
   if (id) cachedProfileId = id;
   return id;
 }
@@ -311,7 +354,9 @@ export async function getSelfProfileId(page) {
 export async function claimTask(page, taskId, claimerId) {
   await budget(true); // a claim may spend the reserve
   return page.evaluate(
-    async ({ base, taskId, claimerId }) => {
+    async ({ base, taskId, claimerId, timeoutMs }) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
       let r;
       let text;
       try {
@@ -320,14 +365,19 @@ export async function claimTask(page, taskId, claimerId) {
           credentials: 'include',
           headers: { 'content-type': 'application/json', 'x-trpc-source': 'hai-task-bot' },
           body: JSON.stringify({ '0': { json: { taskId, claimerId } } }),
+          signal: ctl.signal,
         });
         text = await r.text();
       } catch (e) {
+        // An aborted claim may still have been processed by the server; the
+        // caller's reconcile against the held count is what resolves that.
         return {
           status: 0, ok: false, targeted: true, serverConfirmed: false,
           claimedId: null, claimedTaskStatus: null, link: null,
           error: String(e).slice(0, 200), raw: '',
         };
+      } finally {
+        clearTimeout(timer);
       }
       let value;
       let error;
@@ -352,7 +402,7 @@ export async function claimTask(page, taskId, claimerId) {
         raw: text.slice(0, 600),
       };
     },
-    { base: TRPC, taskId, claimerId },
+    { base: TRPC, taskId, claimerId, timeoutMs: CLAIM_TIMEOUT_MS },
   );
 }
 
@@ -367,14 +417,28 @@ export async function claimTask(page, taskId, claimerId) {
 export async function claimNextTask(page, projectId) {
   await budget(true); // a claim may spend the reserve
   return page.evaluate(
-    async ({ base, projectId }) => {
-      const r = await fetch(`${base}/task.claimNextTask?batch=1`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'content-type': 'application/json', 'x-trpc-source': 'hai-task-bot' },
-        body: JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }),
-      });
-      const text = await r.text();
+    async ({ base, projectId, timeoutMs }) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), timeoutMs);
+      let r;
+      let text;
+      try {
+        r = await fetch(`${base}/task.claimNextTask?batch=1`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json', 'x-trpc-source': 'hai-task-bot' },
+          body: JSON.stringify({ '0': { json: { annotationProjectId: projectId } } }),
+          signal: ctl.signal,
+        });
+        text = await r.text();
+      } catch (e) {
+        return {
+          status: 0, ok: false, serverConfirmed: false, claimedId: null,
+          claimedTaskStatus: null, link: null, error: String(e).slice(0, 200), raw: '',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
       let value;
       let error;
       try {
@@ -403,7 +467,7 @@ export async function claimNextTask(page, projectId) {
         raw: text.slice(0, 600),
       };
     },
-    { base: TRPC, projectId },
+    { base: TRPC, projectId, timeoutMs: CLAIM_TIMEOUT_MS },
   );
 }
 

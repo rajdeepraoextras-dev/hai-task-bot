@@ -31,6 +31,11 @@ const THROTTLE_BACKOFF_MAX_MS = 8_000;
 const REFUSED_COOLDOWN_MS = 20_000;
 // The "you are probably at the allowance" note is worth one line per window.
 const HINT_COOLDOWN_MS = 10 * 60 * 1000;
+// How long an id the portal called taken stays off the target list. The
+// claimable listing lags reality by seconds, so without this the same dead id
+// is attacked on every cycle for as long as the listing keeps showing it. The
+// TTL is a safety net; the register is normally cleared when the window closes.
+const DEAD_ID_TTL_MS = 90 * 1000;
 
 const LOST_RE = /already has an active claim|already claimed|CONFLICT/i;
 const THROTTLED_RE = /THROTTLED|TOO_MANY_REQUESTS|rate.?limit/i;
@@ -80,11 +85,30 @@ let throttleBackoffMs = 0;
 // Reset when the availability window closes (see check.mjs).
 let volleyCapAdaptive = null;
 let lastHintAt = 0;
+// taskId -> epoch ms after which it may be tried again.
+const deadIds = new Map();
+
+/** Remember that the portal says this task already belongs to someone else. */
+function markTaken(id, nowMs) {
+  if (id) deadIds.set(id, nowMs + DEAD_ID_TTL_MS);
+}
+
+/** True if the portal has already told us this id is gone. Expires itself. */
+function knownTaken(id, nowMs) {
+  const until = deadIds.get(id);
+  if (until === undefined) return false;
+  if (until <= nowMs) {
+    deadIds.delete(id);
+    return false;
+  }
+  return true;
+}
 
 /** A new batch is a new window: forget what the last one's throttle taught. */
 export function resetVolleyAdaptation() {
   volleyCapAdaptive = null;
   throttleBackoffMs = 0;
+  deadIds.clear();
 }
 
 /** Test hook: clear every piece of in-memory claim state. */
@@ -97,7 +121,7 @@ export function _resetClaimStateForTests() {
 
 /** What the volley sizing currently is, for the dashboard. */
 export function claimTuning() {
-  return { cooldownUntil, throttleBackoffMs, volleyCapAdaptive };
+  return { cooldownUntil, throttleBackoffMs, volleyCapAdaptive, knownTakenIds: deadIds.size };
 }
 
 function toMinutes(hhmm) {
@@ -292,9 +316,24 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   // flagged for rework it answers every call with that task instead of reaching
   // the open queue — which is how 50 available tasks produced 310 "re-affirmed
   // existing task" responses and zero claims.
-  const targets = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
+  const nowMs = now.getTime();
+  const fresh = (Array.isArray(claimableTaskIds) ? claimableTaskIds : []).filter(
     (id) => isTaskId(id) && !beforeIds.has(id),
   );
+  const targets = fresh.filter((id) => !knownTaken(id, nowMs));
+
+  // Every listed task is one the portal has already handed to someone else.
+  // Firing again would spend posts on a stale listing, so wait for the next
+  // change instead. Deliberately BEFORE the write-ahead: nothing is attempted,
+  // so nothing should move the spacing clock.
+  if (fresh.length > 0 && targets.length === 0) {
+    log(
+      `autoclaim: every listed task on ${project.name} is one the portal already said is taken ` +
+        `(${fresh.length} id(s), still showing in the listing) — not spending a post on it`,
+    );
+    return 'all-taken';
+  }
+
   let claimerId = null;
   if (targets.length) {
     try {
@@ -356,6 +395,11 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
         ),
       );
       const kinds = results.map(classifyClaimResult);
+      // A lost race is the portal telling us that id belongs to someone else.
+      // That answer does not go stale within a window, so stop targeting it.
+      picks.forEach((id, i) => {
+        if (kinds[i] === 'lost') markTaken(id, Date.now());
+      });
       wins = results.filter((_, i) => kinds[i] === 'won');
       lostCount = kinds.filter((k) => k === 'lost').length;
       throttledCount = kinds.filter((k) => k === 'throttled').length;

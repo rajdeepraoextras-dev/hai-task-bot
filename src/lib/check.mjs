@@ -171,6 +171,7 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     !/^blocked:/.test(claimResult) &&
     claimResult !== 'needs-fix' &&
     claimResult !== 'already-held' &&
+    claimResult !== 'all-taken' &&
     claimResult !== 'paused' &&
     claimResult !== 'disabled' &&
     claimResult !== 'not-configured'
