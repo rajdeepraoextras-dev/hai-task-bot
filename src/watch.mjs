@@ -103,13 +103,19 @@ const run = async () => {
         strikePolling: config.autoClaim.strikePolling !== false,
       });
       const atOrAfterDrop = (plan0.msToDrop ?? 0) <= 0;
+      // On-grid: inside the predicted window, from the instant onward. Firing
+      // during the lead-in spends the one-per-minute shot on an empty board.
+      const atPredictedDrop = plan0.tier === 'strike' && atOrAfterDrop;
+      // Off-grid: tasks are demonstrably on the board right now. About 13% of
+      // batches arrive nowhere near the predicted instant, and the 2026-09-18
+      // 17:52 batch - 44 tasks, 30 targeted posts, none won - was one of them.
+      // There is no question of wasting the shot here: the board is not empty.
       const striking =
         config.autoClaim.blindClaim &&
         lock.ok &&
         !strikesOff &&
         strikes < config.autoClaim.maxStrikesPerWindow &&
-        plan0.tier === 'strike' &&
-        (atOrAfterDrop || hot);
+        (atPredictedDrop || hot);
 
       let summary = null;
       if (striking) {

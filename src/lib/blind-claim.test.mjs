@@ -200,3 +200,36 @@ test('the write-ahead advances spacing even though we fired blind', async () => 
   await run(page(() => EMPTY), s, heldSnap());
   assert.ok(s.lastClaimAttemptAt > 0, 'an attempt that happened must move the spacing clock');
 });
+
+// --- 2026-09-18 17:52: the off-grid batch ---------------------------------
+// 25 tasks landed 2m31s after the predicted instant, grew to 44, and were gone
+// in 45 seconds. Five volleys, thirty targeted posts, none won. The strike
+// window had already opened on an empty board and closed, so the blind claim -
+// the one path that does not depend on the stale listing - was gated off at
+// exactly the moment it was needed.
+test('the blind claim is allowed on a hot board, not only at a predicted drop', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
+  const m = /const striking =([\s\S]*?);/.exec(src);
+  assert.ok(m, 'the striking condition should still exist');
+  const cond = m[1];
+
+  assert.match(cond, /\(atPredictedDrop \|\| hot\)/,
+    'a hot board must be able to fire a blind claim on its own');
+  assert.doesNotMatch(cond, /tier === 'strike' &&\s*\n?\s*\(atOrAfterDrop \|\| hot\)/,
+    'the old form gated everything behind the strike window');
+
+  // The guards that make it safe must all still be in the same condition.
+  for (const guard of ['config.autoClaim.blindClaim', 'lock.ok', '!strikesOff', 'maxStrikesPerWindow']) {
+    assert.ok(cond.includes(guard), 'lost the guard: ' + guard);
+  }
+});
+
+test('an on-grid strike still only fires from the instant onward, never early', async () => {
+  // Firing during the lead-in spends the one-per-minute shot on an empty
+  // board, which on 2026-09-14 locked the endpoint for 58 seconds.
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
+  assert.match(src, /const atPredictedDrop = plan0\.tier === 'strike' && atOrAfterDrop;/,
+    'the on-grid path must still require being at or after the drop instant');
+});
