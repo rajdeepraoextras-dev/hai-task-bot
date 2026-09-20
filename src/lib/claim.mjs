@@ -25,7 +25,10 @@ const MAX_VOLLEY = 10;
 // the volley narrows to what got through, and if NOTHING got through the bot
 // stands off for a moment instead of hammering a closed door.
 const THROTTLE_BACKOFF_FIRST_MS = 2_000;
-const THROTTLE_BACKOFF_MAX_MS = 8_000;
+// The portal asks for 15-120s when it throttles (see hai.mjs, and the read
+// path clamp in check.mjs). A ladder that topped out at 8s spent most of
+// every penalty posting into it. 2s -> 4s -> 8s -> ... -> 120s instead.
+const THROTTLE_BACKOFF_MAX_MS = 120_000;
 // When the portal refuses a claim on its own rules (allowance, eligibility)
 // nothing in this window will change its mind, so stop spending posts on it.
 const REFUSED_COOLDOWN_MS = 20_000;
@@ -34,7 +37,8 @@ const HINT_COOLDOWN_MS = 10 * 60 * 1000;
 // How long an id the portal called taken stays off the target list. The
 // claimable listing lags reality by seconds, so without this the same dead id
 // is attacked on every cycle for as long as the listing keeps showing it. The
-// TTL is a safety net; the register is normally cleared when the window closes.
+// TTL is the ONLY thing that expires an entry: the register deliberately
+// survives a window close, because that fires on every board flicker.
 const DEAD_ID_TTL_MS = 90 * 1000;
 
 const LOST_RE = /already has an active claim|already claimed|CONFLICT/i;
@@ -108,12 +112,20 @@ function knownTaken(id, nowMs) {
 export function resetVolleyAdaptation() {
   volleyCapAdaptive = null;
   throttleBackoffMs = 0;
-  deadIds.clear();
+  // deadIds is deliberately NOT cleared. This runs whenever the board polls
+  // empty, and during a real drop the board flickers: 2026-09-20T09:50 read
+  // 50 -> 0 -> 48 -> 0 -> 2 -> 0 inside twenty seconds. Clearing here threw
+  // away ids the portal had just told us were taken, and the next volley
+  // posted to them again. They expire on their own after DEAD_ID_TTL_MS.
 }
 
 /** Test hook: clear every piece of in-memory claim state. */
 export function _resetClaimStateForTests() {
   resetVolleyAdaptation();
+  // resetVolleyAdaptation deliberately keeps the dead-id register across a
+  // board flicker; between TESTS it must still go, or one test's lost races
+  // silently shrink the next test's target list.
+  deadIds.clear();
   cooldownUntil = 0;
   lastHintAt = 0;
   lastLoadFailedAlertAt = 0;
@@ -133,12 +145,25 @@ export function claimTuning() {
  * one claim on 2026-09-10.
  */
 export function cooldownMsFrom(res) {
+  return retryHintMsFrom(res) || 60_000;
+}
+
+/**
+ * The wait the portal actually asked for, or 0 if it did not ask.
+ *
+ * Separate from cooldownMsFrom because the two callers need opposite
+ * defaults. The blind path claims one task at a time, so assuming a minute
+ * when the portal says nothing is safe. A volley is mid-drop with a board
+ * emptying in seconds, and standing off a minute on a guess would forfeit
+ * the rest of it - there, only an explicit instruction should stop us.
+ */
+export function retryHintMsFrom(res) {
   const raw = `${res?.error || ''} ${res?.raw || ''}`;
   const words = /wait\s+(\d+)\s*seconds?/i.exec(raw);
   if (words) return (Number(words[1]) + 1) * 1000;
   const retry = /"retryAfterSeconds"\s*:\s*(\d+)/.exec(raw);
   if (retry) return (Number(retry[1]) + 1) * 1000;
-  return 60_000;
+  return 0;
 }
 
 /**
@@ -578,18 +603,44 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       // Adapt to the claim endpoint's throttle.
       if (throttledCount > 0) {
         const through = wins.length + lostCount + refusedCount;
+
         if (through > 0) {
+          // Posts ARE getting through, so this is metering, not a shut door:
+          // narrow and keep going. The one real instance on record - a volley
+          // of 6 on 2026-09-19T09:49:23 that took 1 and had 5 throttled - went
+          // on to claim again nine seconds later, and standing off on the
+          // portal's stated wait here would have forfeited that.
           volleyCapAdaptive = Math.max(1, Math.min(through, volleyCapAdaptive ?? Infinity));
           throttleBackoffMs = 0;
           log(
             `autoclaim: ${throttledCount} of ${tried} posts throttled — volleys sized ${volleyCapAdaptive} for the rest of this window`,
           );
         } else {
+          // Nothing got through. Wait out whatever the portal named, and fall
+          // back to our own ladder when it named nothing.
+          //
+          // CLAMPED, because this is a number the portal chooses and
+          // cooldownUntil only ever grows: an unclamped hint of
+          // "retryAfterSeconds": 86400 - an allowance reset, or a field
+          // reported in ms - would stop all claiming for a day, in memory,
+          // with no alert and no recovery short of a restart. The read path
+          // has always clamped the same field (check.mjs), and this is the
+          // matching guard for the claim path.
+          const hint = Math.min(
+            THROTTLE_BACKOFF_MAX_MS,
+            Math.max(0, ...results.filter((_, i) => kinds[i] === 'throttled').map(retryHintMsFrom)),
+          );
           throttleBackoffMs = throttleBackoffMs
             ? Math.min(THROTTLE_BACKOFF_MAX_MS, throttleBackoffMs * 2)
             : THROTTLE_BACKOFF_FIRST_MS;
-          cooldownUntil = Date.now() + throttleBackoffMs;
-          log(`autoclaim: every post throttled — standing off ${throttleBackoffMs / 1000}s before the next volley`);
+          const standoff = Math.max(hint, throttleBackoffMs);
+          // Math.max, not assignment: the hint and the ladder both write here,
+          // and neither may cut short a standoff the other already set.
+          cooldownUntil = Math.max(cooldownUntil, Date.now() + standoff);
+          log(
+            `autoclaim: every post throttled — standing off ${standoff / 1000}s before the next volley` +
+              (hint > 0 ? ` (the portal asked for ${Math.round(hint / 1000)}s)` : ''),
+          );
         }
       } else {
         throttleBackoffMs = 0;
@@ -718,7 +769,9 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   // The portal refused on its own rules. That is the server's verdict on OUR
   // account, not on the task, so it applies to every task in this window.
   if (refusedCount > 0 || classifyClaimResult(res) === 'refused') {
-    cooldownUntil = Date.now() + REFUSED_COOLDOWN_MS;
+    // Math.max: a throttle earlier in this same volley may already have set
+    // a longer standoff, and a refusal is not permission to resume sooner.
+    cooldownUntil = Math.max(cooldownUntil, Date.now() + REFUSED_COOLDOWN_MS);
     log(
       `autoclaim: the portal REFUSED ${refusedCount || 1} claim(s) on ${project.name}: "${String(res.error || '').slice(0, 200)}" ` +
         `(HTTP ${res.status}) — this is the portal's own limit talking, not a race. Standing off ${REFUSED_COOLDOWN_MS / 1000}s.`,

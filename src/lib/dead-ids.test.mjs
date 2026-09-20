@@ -155,7 +155,18 @@ test('a dead id must never fall through to the untargeted claimNextTask trap', a
   assert.ok(!posted.includes('UNTARGETED'), 'claimNextTask must not be called');
 });
 
-test('a new availability window forgets everything the last one learned', async () => {
+test('a new availability window forgets the throttle, but not what the portal said', async () => {
+  // This used to assert that the window close cleared the dead-id register
+  // too, so "the next window may try that id again". That reasoning assumed
+  // the reset marks a genuine new batch. It does not: check.mjs calls it
+  // whenever the board polls EMPTY, and during a real drop the board flickers
+  // - 2026-09-20T09:50 read 50 -> 0 -> 48 -> 0 -> 2 -> 0 inside twenty seconds.
+  // So in practice it fired three times mid-drop and sent the next volley back
+  // at ids the portal had just called taken.
+  //
+  // Expiry is DEAD_ID_TTL_MS (90s), and drops are ~10 minutes apart, so a
+  // genuinely new window still gets a clean register - it just gets it from
+  // the TTL rather than from the flicker.
   const ids = [U(6)];
   const posted = [];
   const p = page({ posted });
@@ -163,12 +174,12 @@ test('a new availability window forgets everything the last one learned', async 
   await run(p, s, ids);
   assert.equal(claimTuning().knownTakenIds, 1);
 
-  resetVolleyAdaptation(); // check.mjs calls this when the window closes
-  assert.equal(claimTuning().knownTakenIds, 0);
+  resetVolleyAdaptation(); // check.mjs calls this on every empty poll
+  assert.equal(claimTuning().knownTakenIds, 1, 'a flicker must not discard it');
 
   s.lastClaimAttemptAt = 0;
   await run(p, s, ids);
-  assert.equal(posted.length, 2, 'the next window may try that id again');
+  assert.equal(posted.length, 1, 'and the id is not posted at a second time');
 });
 
 test('only a lost race marks an id taken — a throttle or an error must not', async () => {
