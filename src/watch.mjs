@@ -147,9 +147,12 @@ const run = async () => {
           }
         }
         // A win still needs a normal cycle to reconcile the held list and
-        // notify. A miss falls through to one, which is what keeps this to a
-        // single request per cycle rather than two.
-        summary = verdict === 'claimed' || verdict === 'miss' ? await runCheck(page, config, lock.ok) : null;
+        // notify. Verdicts decided locally - 'miss' and the rework guard's
+        // refusal - never touched the portal, so they fall through to a normal
+        // check rather than costing a cycle. Everything else already spent this
+        // cycle's request and must not spend a second.
+        const spentRequest = verdict !== 'miss' && verdict !== 'rework-would-trap';
+        summary = !spentRequest || verdict === 'claimed' ? await runCheck(page, config, lock.ok) : null;
       } else {
         summary = await runCheck(page, config, lock.ok);
       }

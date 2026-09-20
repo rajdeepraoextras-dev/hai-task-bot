@@ -272,3 +272,44 @@ test('a hot burst resets its budget only on the cold-to-hot edge', async () => {
   assert.match(src, /if \(hot && !wasHot\) \{/, 'reset must be edge-triggered, not level-triggered');
   assert.match(src, /wasHot = hot;/, 'and the edge needs the previous value');
 });
+
+test('a strike refused without a request falls through to a normal check', async () => {
+  // The rework guard decides from the warm held snapshot and returns before
+  // any network call, so it costs nothing. Treating it as if it had spent the
+  // cycle's request meant a trapped strike produced no listing and no targeted
+  // volley - on 2026-09-20 that burned 51 cycles, 3 of them on a hot board,
+  // including the only follow-up cycle of the 40-task 18:10 drop.
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
+
+  assert.match(
+    src,
+    /const spentRequest = verdict !== 'miss' && verdict !== 'rework-would-trap';/,
+    'both locally-decided verdicts must count as having spent nothing',
+  );
+  assert.match(src, /summary = !spentRequest \|\| verdict === 'claimed' \? await runCheck/);
+
+  // The old form is what skipped the check on a free refusal.
+  assert.doesNotMatch(
+    src,
+    /summary = verdict === 'claimed' \|\| verdict === 'miss' \? await runCheck/,
+    'the old condition treated a free refusal as a spent request',
+  );
+});
+
+test('the rework guard returns before it touches the portal', async () => {
+  // The fall-through above is only sound while the guard stays local. If it
+  // ever moves below the claimNextTask call, a trapped strike would spend a
+  // request AND get a second one from runCheck in the same cycle.
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('./claim.mjs', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('export async function maybeBlindClaim'));
+  const guard = body.indexOf("return 'rework-would-trap'");
+  // The INVOCATION, not the several comments that also name it.
+  const call = body.search(/await claimNextTask\(/);
+  assert.ok(guard > -1 && call > -1, 'both the guard and the call must exist');
+  assert.ok(
+    guard < call,
+    'the rework guard must refuse before any request, or the fall-through double-spends',
+  );
+});
