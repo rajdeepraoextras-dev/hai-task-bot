@@ -74,6 +74,13 @@ const run = async () => {
   let strikes = 0; // blind claims fired at the current predicted drop
   let strikeWindowId = null; // which drop those belong to
   let strikesOff = false; // this window answered in a way more strikes cannot improve
+  // A hot burst keeps its OWN budget. Sharing the on-grid one meant an off-grid
+  // strike was charged to the nearest predicted drop and spent that drop's shot
+  // minutes before it landed - four times over 2026-09-19/20, each leaving the
+  // upcoming window armed but unable to fire.
+  let hotStrikes = 0;
+  let hotStrikesOff = false;
+  let wasHot = false; // to spot the cold -> hot edge that starts a new burst
 
   while (!stopping) {
     const started = Date.now();
@@ -90,6 +97,12 @@ const run = async () => {
         strikes = 0;
         strikesOff = false;
       }
+      // A new burst begins the moment the board goes from empty to occupied.
+      if (hot && !wasHot) {
+        hotStrikes = 0;
+        hotStrikesOff = false;
+      }
+      wasHot = hot;
 
       // Inside the strike window, claim blind instead of reading the board.
       // The listing runs behind live state, so reading first loses however
@@ -110,22 +123,28 @@ const run = async () => {
       // batches arrive nowhere near the predicted instant, and the 2026-09-18
       // 17:52 batch - 44 tasks, 30 targeted posts, none won - was one of them.
       // There is no question of wasting the shot here: the board is not empty.
-      const striking =
-        config.autoClaim.blindClaim &&
-        lock.ok &&
-        !strikesOff &&
-        strikes < config.autoClaim.maxStrikesPerWindow &&
-        (atPredictedDrop || hot);
+      const maxStrikes = config.autoClaim.maxStrikesPerWindow;
+      // Two budgets, never crossed: the predicted drop's own shot, and the
+      // current hot burst's. An early off-grid strike must not be able to
+      // disarm the window it is racing toward.
+      const onGridShot = atPredictedDrop && !strikesOff && strikes < maxStrikes;
+      const hotShot = hot && !atPredictedDrop && !hotStrikesOff && hotStrikes < maxStrikes;
+      const striking = config.autoClaim.blindClaim && lock.ok && (onGridShot || hotShot);
 
       let summary = null;
       if (striking) {
-        strikes += 1;
+        if (onGridShot) strikes += 1;
+        else hotStrikes += 1;
         const verdict = await strikeClaim(page, config, lock.ok);
         if (verdict !== 'miss') {
-          await log(`strike ${strikes}/${config.autoClaim.maxStrikesPerWindow}: ${verdict}`);
-          // A win, a refusal or a cooldown all mean the remaining strikes in
-          // this window would achieve nothing.
-          if (verdict !== 'empty') strikesOff = true;
+          const spent = onGridShot ? strikes : hotStrikes;
+          await log(`strike ${spent}/${maxStrikes}${onGridShot ? '' : ' (off-grid)'}: ${verdict}`);
+          // A win, a refusal or a cooldown all mean the remaining strikes on
+          // THIS budget would achieve nothing. The other budget is untouched.
+          if (verdict !== 'empty') {
+            if (onGridShot) strikesOff = true;
+            else hotStrikesOff = true;
+          }
         }
         // A win still needs a normal cycle to reconcile the held list and
         // notify. A miss falls through to one, which is what keeps this to a

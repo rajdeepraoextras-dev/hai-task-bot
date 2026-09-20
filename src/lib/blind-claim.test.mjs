@@ -214,13 +214,15 @@ test('the blind claim is allowed on a hot board, not only at a predicted drop', 
   assert.ok(m, 'the striking condition should still exist');
   const cond = m[1];
 
-  assert.match(cond, /\(atPredictedDrop \|\| hot\)/,
+  // The condition moved to two separate budgets (see the off-grid budget test
+  // below); what must still hold is that a hot board can fire on its own.
+  assert.match(cond, /\(onGridShot \|\| hotShot\)/,
     'a hot board must be able to fire a blind claim on its own');
   assert.doesNotMatch(cond, /tier === 'strike' &&\s*\n?\s*\(atOrAfterDrop \|\| hot\)/,
-    'the old form gated everything behind the strike window');
+    'the original form gated everything behind the strike window');
 
   // The guards that make it safe must all still be in the same condition.
-  for (const guard of ['config.autoClaim.blindClaim', 'lock.ok', '!strikesOff', 'maxStrikesPerWindow']) {
+  for (const guard of ['config.autoClaim.blindClaim', 'lock.ok', 'onGridShot', 'hotShot']) {
     assert.ok(cond.includes(guard), 'lost the guard: ' + guard);
   }
 });
@@ -232,4 +234,41 @@ test('an on-grid strike still only fires from the instant onward, never early', 
   const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
   assert.match(src, /const atPredictedDrop = plan0\.tier === 'strike' && atOrAfterDrop;/,
     'the on-grid path must still require being at or after the drop instant');
+});
+
+// --- 2026-09-19/20: an off-grid strike must not disarm the coming drop -----
+// The hot-board change shared one budget, keyed on the NEAREST drop, so a
+// strike fired 1-3 minutes early was charged to a drop that had not happened.
+// Measured: four off-grid strikes, four upcoming windows left armed but unable
+// to fire. Harmless while the rework guard refuses either way; a real loss the
+// moment it opens.
+test('the hot burst and the predicted drop keep separate strike budgets', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
+
+  assert.match(src, /let hotStrikes = 0;/, 'a hot burst needs its own counter');
+  assert.match(src, /let hotStrikesOff = false;/, 'and its own stand-down flag');
+
+  // The two shots must be computed from different state, and the off-grid one
+  // must be excluded from the on-grid budget.
+  assert.match(src, /const onGridShot = atPredictedDrop && !strikesOff && strikes < maxStrikes;/);
+  assert.match(src, /const hotShot = hot && !atPredictedDrop && !hotStrikesOff && hotStrikes < maxStrikes;/);
+
+  // Charging and standing down must both pick the budget that was actually used.
+  assert.match(src, /if \(onGridShot\) strikes \+= 1;\s*\n\s*else hotStrikes \+= 1;/);
+  assert.match(src, /if \(onGridShot\) strikesOff = true;\s*\n\s*else hotStrikesOff = true;/);
+
+  // The old single-budget form must be gone.
+  assert.doesNotMatch(src, /!strikesOff &&\s*\n\s*strikes < config\.autoClaim\.maxStrikesPerWindow &&\s*\n\s*\(atPredictedDrop \|\| hot\)/,
+    'the shared budget is what charged an off-grid strike to the coming drop');
+});
+
+test('a hot burst resets its budget only on the cold-to-hot edge', async () => {
+  // Resetting every hot cycle would give an unbounded number of untargeted
+  // calls through a long burst, against an endpoint that allows about one a
+  // minute.
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../watch.mjs', import.meta.url), 'utf8');
+  assert.match(src, /if \(hot && !wasHot\) \{/, 'reset must be edge-triggered, not level-triggered');
+  assert.match(src, /wasHot = hot;/, 'and the edge needs the previous value');
 });
