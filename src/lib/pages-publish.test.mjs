@@ -53,3 +53,25 @@ test('the static build is what gets published, and it differs from the served on
   assert.notEqual(stat, served, 'publishing the served page would point Pages at the wrong origin');
   assert.ok(stat.length > 1000, 'the static build should be a whole page');
 });
+
+test('the two publishes are serialised, not raced', async () => {
+  // They commit to the same branch and the GitHub Contents API 409s when two
+  // commits race on it. Firing them together is exactly what failed on the
+  // first deploy after page publishing was added: endpoint.json landed and
+  // index.html came back "409 is at <sha> but expected <sha>", leaving the
+  // stable link a version behind with nothing to say so.
+  const src = await readFile(new URL('./tunnel.mjs', import.meta.url), 'utf8');
+  assert.match(
+    src,
+    /await publishEndpoint\(config, url\)[\s\S]{0,200}await publishPage\(/,
+    'the endpoint must be awaited before the page is pushed',
+  );
+});
+
+test('a conflicted page publish is retried against a fresh sha', async () => {
+  const src = await readFile(new URL('./pages.mjs', import.meta.url), 'utf8');
+  assert.match(src, /if \(put\.status === 409\)/, 'a conflict must be handled, not just logged');
+  assert.match(src, /freshSha/, 'and retried against a re-read sha, since the old one is stale');
+  assert.match(src, /if \(freshSha === mine\) return \{ ok: true, unchanged: true \};/,
+    'if the winning commit was our own content, there is nothing left to do');
+});

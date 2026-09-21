@@ -77,7 +77,7 @@ export async function publishPage(config, html) {
       throw new Error(`GitHub ${r.status}`);
     }
 
-    const put = await fetch(`${API}/repos/${repo}/contents/${PAGE_FILE}`, {
+    let put = await fetch(`${API}/repos/${repo}/contents/${PAGE_FILE}`, {
       method: 'PUT',
       headers: headers(tok),
       body: JSON.stringify({
@@ -87,6 +87,27 @@ export async function publishPage(config, html) {
         ...(sha ? { sha } : {}),
       }),
     });
+    if (put.status === 409) {
+      // Someone else committed between our read and our write. The SHA we sent
+      // is stale; re-read it and try once more rather than silently leaving the
+      // published page a version behind.
+      log(`pages: ${PAGE_FILE} conflicted, retrying once`);
+      const again = await fetch(`${API}/repos/${repo}/contents/${PAGE_FILE}?ref=${encodeURIComponent(branch)}`, {
+        headers: headers(tok),
+      });
+      const freshSha = again.ok ? (await again.json()).sha || null : null;
+      if (freshSha === mine) return { ok: true, unchanged: true };
+      put = await fetch(`${API}/repos/${repo}/contents/${PAGE_FILE}`, {
+        method: 'PUT',
+        headers: headers(tok),
+        body: JSON.stringify({
+          message: 'Dashboard page update',
+          content: body.toString('base64'),
+          branch,
+          ...(freshSha ? { sha: freshSha } : {}),
+        }),
+      });
+    }
     if (!put.ok) {
       log(`pages: could not publish ${PAGE_FILE} to ${repo}: ${put.status} ${(await put.text()).slice(0, 160)}`);
       return { ok: false, error: `GitHub ${put.status}` };

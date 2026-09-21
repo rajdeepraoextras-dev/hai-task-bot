@@ -81,16 +81,16 @@ export function startTunnel(config) {
     // Keep the GitHub Pages copy pointed at this tunnel, so its URL stays the
     // one stable link. Fire-and-forget: the direct link below works regardless.
     if (pagesConfigured(config)) {
-      publishEndpoint(config, url).catch((e) => log('pages: publish failed', String(e)));
-      // And the page itself. endpoint.json kept the Pages copy pointed at the
-      // right bot, but nothing kept the dashboard it loads up to date: after
-      // the 2026-09-21 redesign the tunnel served the new page while the
-      // stable link still served the old one, with nothing to show it was
-      // stale. publishPage compares SHAs first, so an unchanged page is one
-      // API read and no commit.
-      publishPage(config, renderPage({ mode: 'static' })).catch((e) =>
-        log('pages: page publish failed', String(e)),
-      );
+      // Both commit to the same branch, and the GitHub Contents API 409s when
+      // two commits race on it - which is exactly what happened on the first
+      // deploy after these were fired together. So: endpoint first (it is the
+      // one that makes the dashboard reachable at all), then the page.
+      void (async () => {
+        await publishEndpoint(config, url).catch((e) => log('pages: publish failed', String(e)));
+        await publishPage(config, renderPage({ mode: 'static' })).catch((e) =>
+          log('pages: page publish failed', String(e)),
+        );
+      })();
     }
     const stable = pagesLink(config);
     await sendTelegram(
