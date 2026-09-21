@@ -1,0 +1,213 @@
+// Actually RUN the dashboard's paint code against a realistic payload.
+//
+// Everything else that tests this page only asserts the HTML string contains
+// certain element ids, and a parse check that it is syntactically valid. Both
+// passed while the live dashboard was throwing a TypeError on every tick:
+// `hrs` is the activeHours string ('always'), and a rename left one call site
+// doing `hrs.map(...)`. tick() is driven by setInterval with no .catch(), so
+// every tick died at the same line and every panel below the rhythm bars sat
+// on its placeholder forever - the latency and throttle panels among them,
+// which are the ones that speak to the actual claim-speed problem.
+//
+// A syntax check cannot catch that. Only execution can.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+const { renderPage } = await import('./dashboard-page.mjs');
+
+/** The smallest DOM that lets the page's own code run. */
+function harness() {
+  const els = new Map();
+  const make = (id) => ({
+    id,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    checked: false,
+    style: {},
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    getAttribute: () => null,
+    addEventListener() {},
+    appendChild() {},
+    focus() {},
+    querySelectorAll: () => [],
+  });
+  const doc = {
+    getElementById(id) {
+      if (!els.has(id)) els.set(id, make(id));
+      return els.get(id);
+    },
+    querySelectorAll: () => [],
+    addEventListener() {},
+    createElement: () => make('x'),
+    body: make('body'),
+    hidden: false,
+  };
+  return { doc, els };
+}
+
+/** A payload with every field the page consumes, shaped like the real one. */
+function payload(now) {
+  const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
+  return {
+    now,
+    ok: true,
+    alive: true,
+    uptimeSec: 3600,
+    startedAt: now - 3_600_000,
+    lastPollAt: now - 1000,
+    lastPollAgoSec: 1,
+    lastHeartbeatAt: now - 7_200_000,
+    logSizeBytes: 4_400_000,
+    sessionExpiredAlert: false,
+    stateLoadFailed: false,
+    pause: { paused: false },
+    lock: { pid: 1234, ageSec: 1 },
+    events: [{ ts: new Date(now).toISOString(), kind: 'poll', text: 'poll {}' }],
+    lastPollSummary: {},
+    config: {
+      pollIntervalSeconds: 2,
+      taskDeadlineHours: 24,
+      projects: [{ id: PID, name: 'Project Dynamo' }],
+      // null is the real configured value, and it is what made `hrs` a string.
+      autoClaim: {
+        enabled: true, dryRun: false, volleySize: 6, maxClaimsPerDay: 0,
+        maxConcurrentClaimed: 0, allowancePer24h: 10, minSecondsBetweenClaims: 1,
+        activeHours: null, strikePolling: true,
+      },
+    },
+    claims: {},
+    claimWindow: {
+      reworkHeld: 0, used: 5, cap: 10, believedCap: 10, observedMax24h: 17,
+      capConfirmed: false, lastRefusedAt: null, atCap: false, held: 0,
+      concurrentCap: null, atConcurrentCap: false,
+      nextSlotAt: now + 3_600_000, nextSlotInSec: 3600,
+      localDailyCap: null, localConcurrentCap: null,
+    },
+    schedule: {
+      locked: true, summary: 'every 10m', periodMin: 10, phaseSec: 8,
+      spreadSec: 3, samples: 60, inliers: 45,
+      nextDropAt: now + 120_000, nextDropInSec: 120, observed: [],
+    },
+    health: {
+      polls: 1400, errors: 8, rateLimited: 0, claims: 0, restarts: 0, notifies: 2,
+      medianPollGapSec: 2, windowLabel: 'last hour',
+      budget: { used: 30, limit: 52, pollLimit: 46 },
+    },
+    latency: { listP50: 520, listP95: 803, listMax: 993, claimP50: 461, claimMax: 700, samples: 10 },
+    tuning: { cooldownUntil: 0, throttleBackoffMs: 0, volleyCapAdaptive: null, knownTakenIds: 3, cooldownSecLeft: 0 },
+    race: { volleys: 9, posts: 28, won: 0, lost: 25, throttledVolleys: 2, winRate: 0, lastWinAt: null, since: now - 86_400_000 },
+    census: { total: 12, recycled: 2, recycledPct: 16.7, since: now - 7_200_000, medianReturnMs: 600_000, top: [{ id: 'abc12345-0000-4000-8000-000000000000', visits: 3, title: 'a task', first: now - 7_200_000, last: now - 600_000, ageSec: 600 }] },
+    rhythm: {
+      total: 52, big: 6, bigPairs: 11, bigHits: 2, bigRatio: 8.4, since: now - 190_000_000,
+      byHour: Array.from({ length: 24 }, (_, i) => ({ drops: i % 3, tasks: i * 2, big: i === 23 ? 1 : 0 })),
+      slots: [{ at: now - 86_400_000, n: 40, hhmm: '23:40' }],
+    },
+    forecast: {
+      expected: 64, lo: 41, hi: 88, hoursLeft: 4.6, daysObserved: 1,
+      minSamplesPerHour: 2, confidence: 'guess', appearedToday: 178, dropsToday: 32,
+      bigToday: 3, claimedToday: 4, capturePct: 2.2, lastDropAt: now - 7_800_000, sinceLastDropSec: 7800,
+    },
+    ciKnown: {},
+    ciTracked: [],
+    projects: {
+      'Project Dynamo': {
+        id: PID, name: 'Project Dynamo', hasClaimable: false, tasksListed: 0,
+        newTaskCount: 0, lastCheckedAt: now - 1000, lastCheckedAgoSec: 1,
+        lastNotifyAt: null, lastHeldNagAt: null,
+        lastClaimVerdict: { verdict: 'lost-race', at: now - 60_000 },
+        availability: { lastAvailableAt: now - 7_800_000, lastAvailableAgoSec: 7800, open: null, windows24h: 35, uptimePct24h: 0.1, windows: [{ start: now - 7_800_000, end: now - 7_797_000, peak: 3, durationMs: 3000, claims: 0 }] },
+        held: { count: 0, at: now, ageSec: 1, tasks: [], reworkCount: 0, freeSlots: null },
+      },
+    },
+  };
+}
+
+/** Run the page's inline script in the harness and return its scope. */
+function runPage(mode) {
+  const page = renderPage({ mode });
+  const js = page.slice(page.lastIndexOf('<script>') + 8, page.lastIndexOf('</script>'));
+  const { doc, els } = harness();
+
+  const calls = [];
+  const fakeFetch = async (url) => {
+    calls.push(String(url));
+    const now = Date.UTC(2026, 8, 21, 14, 0);
+    const body = String(url).includes('/api/logs') ? { lines: [] } : payload(now);
+    return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+
+  const scope = {
+    document: doc,
+    window: { addEventListener() {}, location: { hash: '', pathname: '/', search: '' } },
+    location: { hash: '', pathname: '/', search: '' },
+    history: { replaceState() {} },
+    localStorage: { getItem: () => 'tok', setItem() {}, removeItem() {} },
+    fetch: fakeFetch,
+    setInterval: () => 0,
+    clearInterval() {},
+    setTimeout: (fn) => { /* do not defer in tests */ return 0; },
+    clearTimeout() {},
+    navigator: { clipboard: { writeText: async () => {} } },
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Object,
+    Array,
+    isNaN,
+    parseInt,
+    parseFloat,
+    encodeURIComponent,
+    decodeURIComponent,
+    Response,
+  };
+
+  const names = Object.keys(scope);
+  // Expose tick() so the test can drive a render directly.
+  const fn = new Function(...names, js + '\n;return { tick: typeof tick === "function" ? tick : null };');
+  const out = fn(...names.map((n) => scope[n]));
+  return { ...out, els, calls };
+}
+
+for (const mode of ['served', 'static']) {
+  test(`the ${mode} page paints a full status without throwing`, async () => {
+    const { tick, els } = runPage(mode);
+    assert.ok(tick, 'tick() must exist; the page is driven by it');
+
+    // This is the whole point: a TypeError here is what shipped.
+    await tick();
+
+    // Panels below the rhythm bars are the ones a mid-render throw kills.
+    for (const id of ['latency', 'tuning', 'race', 'fc', 'pool', 'rhythm', 'health', 'cfg', 'sched', 'allow']) {
+      const el = els.get(id);
+      assert.ok(el, `#${id} was never touched — the render stopped before reaching it`);
+      assert.ok(
+        String(el.innerHTML).length > 0,
+        `#${id} rendered empty — the paint threw before filling it`,
+      );
+    }
+  });
+}
+
+test('a second tick is also clean, so nothing depends on first-run state', async () => {
+  const { tick } = runPage('served');
+  await tick();
+  await tick();
+});
+
+test('the rhythm bars are built from the hourly array, not the active-hours string', async () => {
+  // The exact bug: `const hrs` is activeHours ('always' when unset) and a
+  // rename left one call site doing hrs.map(...). Assert the rendered bars
+  // actually contain 24 hourly rows.
+  const { tick, els } = runPage('served');
+  await tick();
+  const html = String(els.get('rhythm').innerHTML);
+  const rows = (html.match(/class="bar"/g) || []).length;
+  assert.equal(rows, 24, `expected 24 hourly bars, got ${rows}`);
+  assert.ok(!html.includes('always'), 'the active-hours string must never reach the rhythm panel');
+});

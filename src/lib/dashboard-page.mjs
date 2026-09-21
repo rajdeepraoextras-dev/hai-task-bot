@@ -860,7 +860,7 @@ async function tick(){
     ? ry.total + ' drops recorded, ' + ry.big + ' of them big'
     : 'no drops recorded yet';
   $('rhythm').innerHTML = ryHours.length
-    ? '<div class="bars">' + hrs.map((h,i) => {
+    ? '<div class="bars">' + ryHours.map((h,i) => {
         const lbl = String(i).padStart(2,'0') + ':00';
         const w = Math.round((h.tasks/maxT)*100);
         return '<div class="bar"><span class="d">' + lbl + '</span>' +
