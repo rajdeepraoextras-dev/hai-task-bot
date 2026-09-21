@@ -131,6 +131,31 @@ export function _resetClaimStateForTests() {
   lastLoadFailedAlertAt = 0;
 }
 
+/**
+ * The most claims ever made inside any window of `windowMs`.
+ *
+ * The measured answer to "what does the portal actually allow". The configured
+ * allowancePer24h is a prior we chose; this is what has been achieved, and on
+ * 2026-09-21 it was 17 against a believed 10 - so the belief must never be
+ * presented as a ceiling.
+ */
+export function peakClaimsInWindow(claimLog, windowMs = DAY_MS) {
+  const t = (Array.isArray(claimLog) ? claimLog : [])
+    .map((x) => new Date(x).getTime())
+    // > 0, not just finite: new Date(null) is 0, which would count a null entry
+    // as a claim made at the epoch and inflate the peak.
+    .filter((x) => Number.isFinite(x) && x > 0)
+    .sort((a, b) => a - b);
+  let peak = 0;
+  for (let i = 0, j = 0; i < t.length; i++) {
+    // >=, to match the exclusive window used everywhere else: a claim exactly
+    // 24h old has already aged out.
+    while (t[i] - t[j] >= windowMs) j += 1;
+    peak = Math.max(peak, i - j + 1);
+  }
+  return peak;
+}
+
 /** What the volley sizing currently is, for the dashboard. */
 export function claimTuning() {
   return { cooldownUntil, throttleBackoffMs, volleyCapAdaptive, knownTakenIds: deadIds.size };

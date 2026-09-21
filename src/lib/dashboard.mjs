@@ -7,7 +7,7 @@ import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
-import { claimTuning } from './claim.mjs';
+import { claimTuning, peakClaimsInWindow } from './claim.mjs';
 import { censusSummary, dropRhythm } from './census.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
@@ -66,7 +66,7 @@ function pct(sorted, p) {
 async function raceStats(now) {
   if (raceCache.value && now - raceCache.at < RACE_TTL_MS) return raceCache.value;
   const lines = await tailLines(LOG_PATH, RACE_BYTES, 200_000);
-  const r = { volleys: 0, posts: 0, won: 0, lost: 0, throttledVolleys: 0, winRate: null, lastWinAt: null, since: null };
+  const r = { volleys: 0, posts: 0, won: 0, lost: 0, throttledVolleys: 0, winRate: null, lastWinAt: null, since: null, lastRefusedAt: null, refusals: 0 };
   for (const line of lines) {
     const m = LINE_RE.exec(line);
     if (!m) continue;
@@ -82,6 +82,12 @@ async function raceStats(now) {
       if (THROTTLE_RE.test(m[2])) r.throttledVolleys += 1;
     } else if (THROTTLE_RE.test(m[2])) {
       r.throttledVolleys += 1;
+    }
+    // The portal saying no on its OWN rules - the only real evidence that a
+    // ceiling exists. Our allowance figure is a guess; this is not.
+    if (/autoclaim: the portal REFUSED/.test(m[2])) {
+      r.refusals += 1;
+      if (t) r.lastRefusedAt = t;
     }
   }
   const decided = r.won + r.lost;
@@ -264,11 +270,25 @@ export async function buildStatus(config) {
     // Rework tasks occupy claim slots until they are submitted, so they are
     // worth reporting separately from the plain held count.
     const reworkHeld = heldSnapshots.reduce((n, h) => n + ((h.reworkIds || []).length || 0), 0);
+    // The most claims ever achieved in any rolling 24h. This is measured, so
+    // it is the honest yardstick for whether the believed allowance is real.
+    const observedMax = peakClaimsInWindow(state.claimLog, CLAIM_WINDOW_MS);
+
+    // Only the portal can tell us we are capped. It never has: zero REFUSED
+    // lines in the retained log, against 31 occasions above the believed 10.
+    const refusedAt = raceCache.value?.lastRefusedAt || null;
+    const refusedRecently = refusedAt != null && now - refusedAt < 86400000;
+
     out.claimWindow = {
       reworkHeld,
       used: inWindow,
       cap: claimCap,
-      atCap: claimCap != null && inWindow >= claimCap,
+      believedCap: claimCap,
+      observedMax24h: observedMax || null,
+      capConfirmed: refusedRecently,
+      lastRefusedAt: refusedAt,
+      // Evidence, not arithmetic against a number we invented.
+      atCap: refusedRecently,
       held: heldNow,
       concurrentCap,
       atConcurrentCap: concurrentCap != null && heldNow >= concurrentCap,
