@@ -169,11 +169,22 @@ export function recordDropSize(atMs, n) {
   if (!Number.isFinite(atMs) || !Number.isFinite(n) || n <= 0) return;
   const last = drops[drops.length - 1];
   // Same visit: a board polled repeatedly is one drop, whose size is its peak.
-  if (last && atMs - last.at < SAME_VISIT_MS) {
+  //
+  // The lower bound matters as much as the upper one. Without it, a timestamp
+  // EARLIER than the last entry gives a negative gap, which is trivially under
+  // the window, so an unrelated older drop is swallowed into the newest one and
+  // its tasks vanish from the day they belong to. The poll loop always moves
+  // forward, but the backfill replays log history into an existing file and a
+  // clock correction can do it too.
+  const gap = last ? atMs - last.at : Infinity;
+  if (last && gap >= 0 && gap < SAME_VISIT_MS) {
     last.n = Math.max(last.n, n);
     last.at = Math.min(last.at, atMs);
   } else {
     drops.push({ at: atMs, n });
+    // Out-of-order arrivals are rare; keeping the list sorted is cheaper than
+    // every reader having to cope with an unsorted one.
+    if (gap < 0) drops.sort((a, b) => a.at - b.at);
     if (drops.length > MAX_DROPS_KEPT) drops = drops.slice(-MAX_DROPS_KEPT);
   }
   dirty = true;
@@ -234,5 +245,114 @@ export function dropRhythm(nowMs = Date.now(), tzOffsetMin = 330, bigMin = 20, t
     bigRatio: expected > 0 ? Math.round((hits / expected) * 10) / 10 : null,
     slots,
     since: drops[0].at,
+  };
+}
+
+// --- forecast ---------------------------------------------------------------
+//
+// How many more tasks should appear today?
+//
+// This is NOT a model. With one fully-watched day and 1-3 observations per hour
+// of day, fitting anything would be overfitting noise and reporting the result
+// as insight. It is an hour-of-day average with the observed range around it,
+// and it ships its own sample size so the number can be discounted properly.
+//
+// It gets better on its own: every day watched adds an observation to all 24
+// hours, and `daysObserved` in the output is what says whether to believe it.
+
+/** Hours of the local day that were fully watched, per hour index. */
+function coverageByHour(drops, tzOffsetMin, nowMs) {
+  const first = drops.length ? drops[0].at : nowMs;
+  const dayStartUtc = (dayKey) => Date.parse(dayKey + 'T00:00:00Z') - tzOffsetMin * 60_000;
+  const local = (t) => new Date(t + tzOffsetMin * 60_000);
+  const days = [...new Set(drops.map((d) => local(d.at).toISOString().slice(0, 10)))].sort();
+
+  // tasks[day][hour], and whether that hour was fully inside the watched span.
+  const tasks = {};
+  for (const d of drops) {
+    const k = local(d.at).toISOString().slice(0, 10);
+    const h = local(d.at).getUTCHours();
+    tasks[k] = tasks[k] || {};
+    tasks[k][h] = (tasks[k][h] || 0) + d.n;
+  }
+
+  const samples = Array.from({ length: 24 }, () => []);
+  for (const k of days) {
+    for (let h = 0; h < 24; h++) {
+      const start = dayStartUtc(k) + h * 3_600_000;
+      if (start < first || start + 3_600_000 > nowMs) continue; // not fully watched
+      samples[h].push(tasks[k]?.[h] || 0);
+    }
+  }
+  return { samples, days };
+}
+
+/**
+ * Expected tasks for the rest of the local day, with the observed range.
+ *
+ * `confidence` is deliberately blunt. Anything under a handful of fully watched
+ * days is a guess dressed as arithmetic, and the dashboard says so in words
+ * rather than letting a tidy number imply more than it should.
+ */
+export function forecastRemaining(nowMs = Date.now(), tzOffsetMin = 330) {
+  if (!drops.length) return { expected: null, lo: null, hi: null, daysObserved: 0, hoursLeft: null, confidence: 'none' };
+
+  const { samples, days } = coverageByHour(drops, tzOffsetMin, nowMs);
+  const local = new Date(nowMs + tzOffsetMin * 60_000);
+  const hourNow = local.getUTCHours();
+  const minuteNow = local.getUTCMinutes();
+
+  let expected = 0;
+  let lo = 0;
+  let hi = 0;
+  let thinnest = Infinity;
+  let hoursLeft = 0;
+
+  for (let h = hourNow; h < 24; h++) {
+    const s = samples[h];
+    // The current hour only counts for the fraction still to come.
+    const frac = h === hourNow ? Math.max(0, 1 - minuteNow / 60) : 1;
+    hoursLeft += frac;
+    if (!s.length) {
+      thinnest = 0;
+      continue;
+    }
+    thinnest = Math.min(thinnest, s.length);
+    const mean = s.reduce((a, b) => a + b, 0) / s.length;
+    expected += mean * frac;
+    lo += Math.min(...s) * frac;
+    hi += Math.max(...s) * frac;
+  }
+
+  // Fully watched days: the honest denominator for all of the above.
+  const first = drops[0].at;
+  const daysObserved = days.filter((k) => {
+    const s = Date.parse(k + 'T00:00:00Z') - tzOffsetMin * 60_000;
+    return s >= first && s + 86_400_000 <= nowMs;
+  }).length;
+
+  const confidence = daysObserved >= 14 ? 'fair' : daysObserved >= 5 ? 'weak' : 'guess';
+
+  return {
+    expected: Math.round(expected),
+    lo: Math.round(lo),
+    hi: Math.round(hi),
+    hoursLeft: Math.round(hoursLeft * 10) / 10,
+    daysObserved,
+    minSamplesPerHour: thinnest === Infinity ? 0 : thinnest,
+    confidence,
+  };
+}
+
+/** Tasks that appeared so far in the local day. */
+export function tasksToday(nowMs = Date.now(), tzOffsetMin = 330) {
+  const local = (t) => new Date(t + tzOffsetMin * 60_000).toISOString().slice(0, 10);
+  const key = local(nowMs);
+  const today = drops.filter((d) => local(d.at) === key);
+  return {
+    tasks: today.reduce((n, d) => n + d.n, 0),
+    drops: today.length,
+    big: today.filter((d) => d.n >= 20).length,
+    lastAt: today.length ? today[today.length - 1].at : null,
   };
 }

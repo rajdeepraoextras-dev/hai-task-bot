@@ -266,6 +266,12 @@ footer{margin-top:20px;font-size:11px;color:var(--faint);text-align:center}
   </div>
 
   <div class="card accent">
+    <h2>Today &amp; outlook <span class="hint" id="fcHint">&mdash;</span></h2>
+    <div class="figs" id="fcFigs"></div>
+    <dl id="fc"></dl>
+  </div>
+
+  <div class="card accent">
     <h2>Daily rhythm <span class="hint" id="rhythmHint">&mdash;</span></h2>
     <div id="rhythm"></div>
     <dl id="rhythmDl"></dl>
@@ -817,6 +823,33 @@ async function tick(){
     ['Last win', rc.lastWinAt ? fmtTime(rc.lastWinAt) + ' <span class="muted">(' + agoStr(Math.round((d.now - rc.lastWinAt)/1000)) + ')</span>' : '<span class="muted">none in the retained log</span>'],
     ['Throttled volleys', (rc.throttledVolleys ?? 0) > 0 ? '<span class="warn">' + rc.throttledVolleys + '</span>' : '0'],
     ['Measured over', rc.since ? 'log since ' + fmtTime(rc.since) : '\\u2014'],
+  ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
+
+  // --- today, and what is left of it ---
+  const fc = d.forecast || {};
+  const conf = fc.confidence || 'none';
+  const confWord = conf === 'fair' ? 'fair' : conf === 'weak' ? 'weak' : 'a guess';
+  $('fcHint').textContent = fc.daysObserved != null
+    ? 'forecast confidence: ' + confWord + ' \u00B7 ' + fc.daysObserved + ' full day(s) observed'
+    : '\u2014';
+  $('fcFigs').innerHTML = [
+    ['Appeared', fc.appearedToday ?? 0, ''],
+    ['Claimed', fc.claimedToday ?? 0, (fc.claimedToday ?? 0) > 0 ? 'good' : 'warn'],
+    ['Capture', fc.capturePct != null ? fc.capturePct + '%' : '\u2014', (fc.capturePct ?? 0) < 10 ? 'warn' : ''],
+    ['Still to come', fc.expected != null ? '~' + fc.expected : '\u2014', ''],
+  ].map(([l,n,c]) => '<div class="fig"><div class="n ' + c + '">' + n + '</div><div class="l">' + l + '</div></div>').join('');
+  $('fc').innerHTML = [
+    ['Tasks appeared today', '<b>' + (fc.appearedToday ?? 0) + '</b> across ' + (fc.dropsToday ?? 0) + ' drop(s)' +
+      ((fc.bigToday ?? 0) > 0 ? ' <span class="muted">(' + fc.bigToday + ' big)</span>' : '')],
+    ['We claimed', '<b>' + (fc.claimedToday ?? 0) + '</b>' + (fc.capturePct != null
+      ? ' <span class="' + ((fc.capturePct < 10) ? 'warn' : 'ok') + '">(' + fc.capturePct + '% of what appeared)</span>' : '')],
+    ['Expected for the rest of today', fc.expected != null
+      ? '<b>~' + fc.expected + '</b> <span class="muted">(seen ' + fc.lo + '\u2013' + fc.hi + ' on the days watched, ' + fc.hoursLeft + 'h left)</span>'
+      : '\u2014'],
+    ['How good is that number?', conf === 'guess'
+      ? '<span class="warn">a guess</span> <span class="muted">\u2014 ' + (fc.daysObserved ?? 0) + ' full day(s) watched, ' + (fc.minSamplesPerHour ?? 0) + ' sample(s) on the thinnest hour. Not a model; an hour-of-day average. It sharpens with every day.</span>'
+      : '<span class="' + (conf === 'fair' ? 'ok' : 'warn') + '">' + confWord + '</span> <span class="muted">(' + fc.daysObserved + ' days)</span>'],
+    ['Since the last drop', fc.sinceLastDropSec != null ? agoStr(fc.sinceLastDropSec) : '\u2014'],
   ].map(([k,v]) => '<dt>' + k + '</dt><dd>' + v + '</dd>').join('');
 
   // --- daily rhythm: does a big release repeat at the same hour? ---

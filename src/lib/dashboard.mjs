@@ -8,7 +8,7 @@ import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
 import { claimTuning, peakClaimsInWindow } from './claim.mjs';
-import { censusSummary, dropRhythm } from './census.mjs';
+import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './census.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -505,6 +505,24 @@ export async function buildStatus(config) {
     out.census = censusSummary(now);
     // IST: the clock the operator actually thinks in.
     out.rhythm = dropRhythm(now, 330);
+
+    // Forecast and capture. The bottom line is not how many tasks appeared or
+    // how many we claimed, but the ratio: everything else is an input to it.
+    const td = tasksToday(now, 330);
+    const IST_DAY = (t) => new Date(t + 330 * 60_000).toISOString().slice(0, 10);
+    const claimedToday = (state.claimLog || [])
+      .map((t) => new Date(t).getTime())
+      .filter((t) => Number.isFinite(t) && t > 0 && IST_DAY(t) === IST_DAY(now)).length;
+    out.forecast = {
+      ...forecastRemaining(now, 330),
+      appearedToday: td.tasks,
+      dropsToday: td.drops,
+      bigToday: td.big,
+      claimedToday,
+      capturePct: td.tasks > 0 ? Math.round((claimedToday / td.tasks) * 1000) / 10 : null,
+      lastDropAt: td.lastAt,
+      sinceLastDropSec: td.lastAt ? Math.round((now - td.lastAt) / 1000) : null,
+    };
   } catch {
     out.census = null;
   }
