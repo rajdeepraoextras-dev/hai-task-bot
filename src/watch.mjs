@@ -4,6 +4,8 @@ import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
 import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
 import { loadCensus, flushCensus } from './lib/census.mjs';
 import { noteCycle, noteStrike } from './lib/runtime.mjs';
+import { startSupabase } from './lib/supabase.mjs';
+import { startSync } from './lib/sync.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
@@ -37,6 +39,8 @@ const run = async () => {
     stopping = true;
     await log(`received ${sig}, shutting down`);
     tunnel?.stop();
+    sync?.stop();
+    await supa?.stop();
     await lock.release();
     await context.close().catch(() => {});
     process.exit(0);
@@ -47,6 +51,10 @@ const run = async () => {
   // Bring the task census in before the first poll, so a restart does not
   // start counting every task as newly seen.
   await loadCensus();
+
+  // Telemetry, entirely off the claim path: its own timers, its own failures.
+  const supa = startSupabase(config);
+  const sync = startSync(config);
 
   await log(
     `watch started — every ${config.pollIntervalSeconds}s${

@@ -78,6 +78,16 @@ export async function loadConfig() {
       enabled: cfg.tunnel?.enabled === true,
       cloudflaredPath: cfg.tunnel?.cloudflaredPath ? String(cfg.tunnel.cloudflaredPath) : '',
     },
+    // Durable copy of the telemetry. Off the claim path entirely: a reconciler
+    // on its own timer reads the local files and upserts them. The bot works
+    // exactly as before when this is absent or unreachable.
+    supabase: cfg.supabase && cfg.supabase.url && cfg.supabase.key
+      ? {
+          url: String(cfg.supabase.url),
+          key: String(cfg.supabase.key),
+          enabled: cfg.supabase.enabled !== false,
+        }
+      : null,
     // Wall-clock UTC windows where a large release has been observed to recur.
     // The 10-minute grid is the strike tiers' job; this covers the daily rhythm,
     // where the uncertainty is tens of minutes. Rate is clamped in strike.mjs so
