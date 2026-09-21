@@ -78,6 +78,21 @@ export async function loadConfig() {
       enabled: cfg.tunnel?.enabled === true,
       cloudflaredPath: cfg.tunnel?.cloudflaredPath ? String(cfg.tunnel.cloudflaredPath) : '',
     },
+    // Wall-clock UTC windows where a large release has been observed to recur.
+    // The 10-minute grid is the strike tiers' job; this covers the daily rhythm,
+    // where the uncertainty is tens of minutes. Rate is clamped in strike.mjs so
+    // a window can never poll hard enough to trip the portal's read throttle.
+    alertWindows: Array.isArray(cfg.alertWindows)
+      ? cfg.alertWindows
+          .filter((w) => w && /^\d{1,2}:\d{2}$/.test(String(w.utc || '')))
+          .map((w) => ({
+            utc: String(w.utc),
+            beforeMin: Number.isFinite(w.beforeMin) ? Number(w.beforeMin) : 15,
+            afterMin: Number.isFinite(w.afterMin) ? Number(w.afterMin) : 15,
+            pollSeconds: Number.isFinite(w.pollSeconds) ? Number(w.pollSeconds) : 1.5,
+            why: w.why ? String(w.why) : '',
+          }))
+      : [],
     // Origins allowed to call the API cross-site (the GitHub Pages copy of the
     // dashboard). The token is still required on every request.
     dashboardAllowOrigins: Array.isArray(cfg.dashboardAllowOrigins)

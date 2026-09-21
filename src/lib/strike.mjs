@@ -49,10 +49,55 @@ const EDGE_MS = 50;
  * @param {number}  [a.now]
  * @returns {{ gapMs:number, floorMs:number, tier:string, msToDrop?:number }}
  */
-export function planGap({ hot, schedule, idleGapMs, strikePolling = true, now = Date.now() }) {
+// The portal 429s the read path at around 27-29 polls a minute and the limiter
+// only lets polling use REQ_LIMIT - CLAIM_RESERVE (46/min). A 429 costs a 30
+// second blackout, which during the one window we care about would be worse
+// than never tightening at all - so an alert window may narrow the cadence,
+// but never past this.
+export const ALERT_MIN_GAP_MS = 1_400;
+
+/**
+ * Are we inside a configured high-alert window, and how fast should we poll?
+ *
+ * Windows are wall-clock UTC times where a large release has been observed to
+ * recur. The 10-minute grid is handled by the strike tiers; this is for the
+ * much coarser daily rhythm, where the uncertainty is tens of minutes rather
+ * than seconds and a strike window would be far too narrow to cover it.
+ *
+ * Returns null when outside every window. Pure, so it can be tested directly.
+ */
+export function alertWindowFor(now, windows) {
+  if (!Array.isArray(windows) || !windows.length) return null;
+  const d = new Date(now);
+  const minOfDay = d.getUTCHours() * 60 + d.getUTCMinutes() + d.getUTCSeconds() / 60;
+  let best = null;
+  for (const w of windows) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(w?.utc || ''));
+    if (!m) continue;
+    const centre = Number(m[1]) * 60 + Number(m[2]);
+    const before = Number.isFinite(w.beforeMin) ? w.beforeMin : 15;
+    const after = Number.isFinite(w.afterMin) ? w.afterMin : 15;
+    // Distance in minutes, wrapping midnight.
+    let delta = minOfDay - centre;
+    if (delta > 720) delta -= 1440;
+    if (delta < -720) delta += 1440;
+    if (delta < -before || delta > after) continue;
+    const gapMs = Math.max(ALERT_MIN_GAP_MS, Math.round((Number(w.pollSeconds) || 1.5) * 1000));
+    if (!best || gapMs < best.gapMs) best = { gapMs, why: String(w.why || ""), centre, delta };
+  }
+  return best;
+}
+
+export function planGap({ hot, schedule, idleGapMs, strikePolling = true, now = Date.now(), alertWindows = null }) {
   if (hot) return { gapMs: HOT_GAP_MS, floorMs: HOT_FLOOR_MS, tier: 'hot' };
+
+  // A high-alert window tightens the IDLE cadence only. The strike tiers below
+  // are already faster, so they still win near a predicted drop; this covers
+  // the long approach where we would otherwise be sitting at the idle gap.
+  const alert = alertWindowFor(now, alertWindows);
+  const baseIdle = alert ? Math.min(idleGapMs, alert.gapMs) : idleGapMs;
   if (strikePolling && schedule?.locked) {
-    const p = pollGapMs(schedule, now, { idleGapMs, lockedIdleGapMs: idleGapMs, tiers: STRIKE_TIERS });
+    const p = pollGapMs(schedule, now, { idleGapMs: baseIdle, lockedIdleGapMs: baseIdle, tiers: STRIKE_TIERS });
     let gapMs = p.gapMs;
     // Never sleep past the opening edge of the strike window. A 6s approach
     // gap taken at -5.5s would otherwise wake at +0.5s, after the drop, with
@@ -64,9 +109,10 @@ export function planGap({ hot, schedule, idleGapMs, strikePolling = true, now = 
     return {
       gapMs,
       floorMs: p.tier === 'strike' ? STRIKE_FLOOR_MS : IDLE_FLOOR_MS,
-      tier: p.tier || 'idle',
+      tier: p.tier || (alert ? 'alert' : 'idle'),
       msToDrop: p.msToDrop,
+      alert: alert || undefined,
     };
   }
-  return { gapMs: idleGapMs, floorMs: IDLE_FLOOR_MS, tier: 'idle' };
+  return { gapMs: baseIdle, floorMs: IDLE_FLOOR_MS, tier: alert ? 'alert' : 'idle', alert: alert || undefined };
 }

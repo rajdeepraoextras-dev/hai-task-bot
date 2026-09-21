@@ -86,6 +86,7 @@ const run = async () => {
   let hotStrikes = 0;
   let hotStrikesOff = false;
   let wasHot = false; // to spot the cold -> hot edge that starts a new burst
+  let inAlert = false; // so entering and leaving a high-alert window is visible
 
   while (!stopping) {
     const started = Date.now();
@@ -119,7 +120,20 @@ const run = async () => {
         schedule,
         idleGapMs: config.pollIntervalSeconds * 1000,
         strikePolling: config.autoClaim.strikePolling !== false,
+        alertWindows: config.alertWindows,
       });
+      // Entering or leaving a high-alert window is worth one line each: it is
+      // the only sign in the log that the cadence changed for a reason.
+      if (!!plan0.alert !== inAlert) {
+        inAlert = !!plan0.alert;
+        await log(
+          inAlert
+            ? `alert window: polling every ${(plan0.alert.gapMs / 1000).toFixed(1)}s` +
+              (plan0.alert.why ? ` — ${plan0.alert.why}` : '')
+            : 'alert window: over, back to the normal cadence',
+        );
+      }
+
       const atOrAfterDrop = (plan0.msToDrop ?? 0) <= 0;
       // On-grid: inside the predicted window, from the instant onward. Firing
       // during the lead-in spends the one-per-minute shot on an empty board.
