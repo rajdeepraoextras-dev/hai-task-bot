@@ -13,7 +13,8 @@ import path from 'node:path';
 import { DATA_DIR } from './paths.mjs';
 import { sendTelegram } from './telegram.mjs';
 import { log } from './log.mjs';
-import { publishEndpoint, pagesConfigured, pagesLink } from './pages.mjs';
+import { publishEndpoint, publishPage, pagesConfigured, pagesLink } from './pages.mjs';
+import { renderPage } from './dashboard-page.mjs';
 
 const TUNNEL_PATH = path.join(DATA_DIR, 'tunnel.json');
 // cloudflared's own startup chatter mentions https://api.trycloudflare.com (the
@@ -53,7 +54,18 @@ export function startTunnel(config) {
     log(`tunnel: up at ${url}`);
     // Keep the GitHub Pages copy pointed at this tunnel, so its URL stays the
     // one stable link. Fire-and-forget: the direct link below works regardless.
-    if (pagesConfigured(config)) publishEndpoint(config, url).catch((e) => log('pages: publish failed', String(e)));
+    if (pagesConfigured(config)) {
+      publishEndpoint(config, url).catch((e) => log('pages: publish failed', String(e)));
+      // And the page itself. endpoint.json kept the Pages copy pointed at the
+      // right bot, but nothing kept the dashboard it loads up to date: after
+      // the 2026-09-21 redesign the tunnel served the new page while the
+      // stable link still served the old one, with nothing to show it was
+      // stale. publishPage compares SHAs first, so an unchanged page is one
+      // API read and no commit.
+      publishPage(config, renderPage({ mode: 'static' })).catch((e) =>
+        log('pages: page publish failed', String(e)),
+      );
+    }
     const stable = pagesLink(config);
     await sendTelegram(
       config,
