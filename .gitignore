@@ -1,6 +1,9 @@
 node_modules/
 data/
-config.json
+# Every copy, not just the live one: a config.json.bak left by an edit holds the
+# same Telegram and Pushover secrets, and untracked-but-not-ignored is one
+# `git add -A` away from being published.
+config.json*
 *.log
 bin/
 data/supervisor.log
