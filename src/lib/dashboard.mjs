@@ -8,7 +8,7 @@ import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
 import { claimTuning } from './claim.mjs';
-import { censusSummary } from './census.mjs';
+import { censusSummary, dropRhythm } from './census.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -483,6 +483,8 @@ export async function buildStatus(config) {
   // the poll path; this only reads what is already in memory.
   try {
     out.census = censusSummary(now);
+    // IST: the clock the operator actually thinks in.
+    out.rhythm = dropRhythm(now, 330);
   } catch {
     out.census = null;
   }

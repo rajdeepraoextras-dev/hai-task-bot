@@ -14,7 +14,7 @@ import {
 } from './hai.mjs';
 import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation } from './claim.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
-import { recordSighting } from './census.mjs';
+import { recordSighting, recordDropSize } from './census.mjs';
 
 const SESSION_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
 const RENOTIFY_COOLDOWN_MS = 10 * 60 * 1000; // don't repeat the same "available" ping within 10 min
@@ -273,6 +273,9 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       const lastEmptyAt = Number(avail.lastEmptyAt) || 0;
       const at = lastEmptyAt && nowMs - lastEmptyAt < 60_000 ? (lastEmptyAt + nowMs) / 2 : nowMs;
       state.dropLog = recordDrop(state.dropLog, at);
+      // Size too, kept separately: dropLog is the scheduler's input and must
+      // stay bare numbers, and the log files that carry sizes rotate in ~35h.
+      recordDropSize(at, res.tasks.length);
     }
     avail.peak = Math.max(avail.peak || 0, res.tasks.length);
     avail.lastAvailableAt = nowMs;

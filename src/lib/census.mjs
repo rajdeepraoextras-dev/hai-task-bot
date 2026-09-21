@@ -44,6 +44,7 @@ export async function loadCensus() {
   try {
     const raw = JSON.parse(await readFile(CENSUS_PATH, 'utf8'));
     for (const [id, v] of Object.entries(raw.tasks || {})) census.set(id, v);
+    if (Array.isArray(raw.drops)) drops = raw.drops.filter((d) => d && Number.isFinite(d.at));
   } catch {
     // No census yet is the normal first-run case.
   }
@@ -87,7 +88,7 @@ export async function flushCensus(nowMs = Date.now(), force = false) {
     census = new Map(sorted);
   }
 
-  const body = JSON.stringify({ updated: new Date(nowMs).toISOString(), tasks: Object.fromEntries(census) });
+  const body = JSON.stringify({ updated: new Date(nowMs).toISOString(), drops, tasks: Object.fromEntries(census) });
   try {
     const tmp = CENSUS_PATH + '.tmp';
     await writeFile(tmp, body);
@@ -140,7 +141,98 @@ export function censusSummary(nowMs = Date.now()) {
 /** Test hook. */
 export function _resetCensusForTests() {
   census = new Map();
+  drops = [];
   loaded = false;
   dirty = false;
   lastFlush = 0;
+}
+
+// --- drop history -----------------------------------------------------------
+//
+// state.dropLog keeps bare timestamps for the schedule inference, and the log
+// files carry the sizes but rotate every ~35 hours. So the question "does a big
+// release recur at the same time each day" could only ever be asked about the
+// last day and a half, which is not long enough to answer it.
+//
+// This keeps {at, n} for far longer, separately, so the scheduler's own input
+// is left exactly as it is.
+
+const MAX_DROPS_KEPT = 4000;
+let drops = [];
+
+export function loadedDrops() {
+  return drops;
+}
+
+/** Record that a batch of `n` tasks appeared at `atMs`. */
+export function recordDropSize(atMs, n) {
+  if (!Number.isFinite(atMs) || !Number.isFinite(n) || n <= 0) return;
+  const last = drops[drops.length - 1];
+  // Same visit: a board polled repeatedly is one drop, whose size is its peak.
+  if (last && atMs - last.at < SAME_VISIT_MS) {
+    last.n = Math.max(last.n, n);
+    last.at = Math.min(last.at, atMs);
+  } else {
+    drops.push({ at: atMs, n });
+    if (drops.length > MAX_DROPS_KEPT) drops = drops.slice(-MAX_DROPS_KEPT);
+  }
+  dirty = true;
+}
+
+/**
+ * Is there a daily rhythm, and does a big release repeat at the same hour?
+ *
+ * `bigRatio` is the honest test: how many cross-day pairs of big drops land at
+ * the same clock time, against how many would by chance. Above 1 means a real
+ * slot; it is reported alongside the pair count because a ratio computed from
+ * two pairs is a hint, not a finding.
+ *
+ * @param {number} tzOffsetMin minutes to add to UTC for the local clock
+ */
+export function dropRhythm(nowMs = Date.now(), tzOffsetMin = 330, bigMin = 20, tolMin = 15) {
+  if (!drops.length) return { total: 0, big: 0, byHour: [], bigRatio: null, bigPairs: 0, bigHits: 0, slots: [] };
+
+  const local = (t) => new Date(t + tzOffsetMin * 60_000);
+  const minOfDay = (t) => local(t).getUTCHours() * 60 + local(t).getUTCMinutes();
+  const dayOf = (t) => local(t).toISOString().slice(0, 10);
+
+  const byHour = Array.from({ length: 24 }, () => ({ drops: 0, tasks: 0, big: 0 }));
+  for (const d of drops) {
+    const h = local(d.at).getUTCHours();
+    byHour[h].drops += 1;
+    byHour[h].tasks += d.n;
+    if (d.n >= bigMin) byHour[h].big += 1;
+  }
+
+  const big = drops.filter((d) => d.n >= bigMin);
+  let pairs = 0;
+  let hits = 0;
+  for (let i = 0; i < big.length; i++) {
+    for (let j = i + 1; j < big.length; j++) {
+      if (dayOf(big[i].at) === dayOf(big[j].at)) continue;
+      pairs += 1;
+      let gap = Math.abs(minOfDay(big[i].at) - minOfDay(big[j].at));
+      gap = Math.min(gap, 1440 - gap);
+      if (gap <= tolMin) hits += 1;
+    }
+  }
+  const expected = pairs * ((2 * tolMin + 1) / 1440);
+
+  // The clock slots where big drops have actually landed, most recent first.
+  const slots = big
+    .slice()
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 10)
+    .map((d) => ({ at: d.at, n: d.n, hhmm: local(d.at).toISOString().slice(11, 16) }));
+
+  return {
+    total: drops.length,
+    big: big.length,
+    byHour,
+    bigPairs: pairs,
+    bigHits: hits,
+    bigRatio: expected > 0 ? Math.round((hits / expected) * 10) / 10 : null,
+    slots,
+    since: drops[0].at,
+  };
 }
