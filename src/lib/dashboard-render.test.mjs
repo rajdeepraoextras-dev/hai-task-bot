@@ -135,7 +135,8 @@ function payload(now) {
 }
 
 /** Run the page's inline script in the harness and return its scope. */
-function runPage(mode) {
+/** @param {(p:object)=>object} [xform] reshape the status payload for a case */
+function runPage(mode, xform) {
   const page = renderPage({ mode });
   const js = page.slice(page.lastIndexOf('<script>') + 8, page.lastIndexOf('</script>'));
   const { doc, els } = harness();
@@ -144,7 +145,8 @@ function runPage(mode) {
   const fakeFetch = async (url) => {
     calls.push(String(url));
     const now = Date.UTC(2026, 8, 21, 14, 0);
-    const body = String(url).includes('/api/logs') ? { lines: [] } : payload(now);
+    const status = xform ? xform(payload(now)) : payload(now);
+    const body = String(url).includes('/api/logs') ? { lines: [] } : status;
     return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
   };
 
@@ -207,6 +209,43 @@ test('a second tick is also clean, so nothing depends on first-run state', async
   const { tick } = runPage('served');
   await tick();
   await tick();
+});
+
+test('the Claude check card paints a verdict, and greys out a stale one', async () => {
+  // The populated branch is the one the default payload never reaches, and a
+  // throw in it would kill every panel below it - which is exactly how the
+  // rhythm-bars TypeError shipped.
+  const fresh = (now) => ({
+    present: true,
+    at: new Date(now - 120_000).toISOString(),
+    ageMs: 120_000,
+    stale: false,
+    abandoned: false,
+    verdict: 'ok',
+    headline: 'Bot healthy, claiming normally',
+    notes: ['0 throttles since the restart', 'poll rate 25/min'],
+    metrics: { polls: 25, throttles: 0 },
+    nextAt: new Date(now + 3_600_000).toISOString(),
+  });
+
+  let r = runPage('served', (p) => ({ ...p, claudeCheck: fresh(p.now) }));
+  await r.tick();
+  assert.ok(r.els.get('ccheckCard'), '#ccheckCard was never touched');
+  assert.match(String(r.els.get('ccheckCard').className), /v-ok/, 'a fresh ok verdict paints green');
+  assert.match(String(r.els.get('ccHeadline').textContent), /Bot healthy/);
+  assert.ok(String(r.els.get('ccMetrics').innerHTML).includes('25'), 'metrics render');
+  assert.equal((String(r.els.get('ccNotes').innerHTML).match(/<li>/g) || []).length, 2);
+
+  // The property that matters: an old verdict must not still read as green.
+  r = runPage('served', (p) => ({
+    ...p,
+    claudeCheck: { ...fresh(p.now), ageMs: 5 * 60 * 60 * 1000, stale: true, abandoned: true },
+  }));
+  await r.tick();
+  const cls = String(r.els.get('ccheckCard').className);
+  assert.match(cls, /v-stale/, 'an abandoned verdict must be greyed');
+  assert.doesNotMatch(cls, /v-ok/, 'and must NOT still be green');
+  assert.match(String(r.els.get('ccBadge').textContent), /stale/i);
 });
 
 test('the rhythm bars are built from the hourly array, not the active-hours string', async () => {

@@ -10,6 +10,7 @@ import { readPause, setPause } from './pause.mjs';
 import { claimTuning, peakClaimsInWindow } from './claim.mjs';
 import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './census.mjs';
 import { runtimeSnapshot } from './runtime.mjs';
+import { readClaudeCheck } from './claude-check.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -572,6 +573,10 @@ export async function buildStatus(config) {
   } catch {
     out.logSizeBytes = null;
   }
+
+  // The written verdict. It reports its own age, so a card left behind by a
+  // session that stopped checking shows as stale rather than as reassurance.
+  out.claudeCheck = await readClaudeCheck(now);
 
   return out;
 }
