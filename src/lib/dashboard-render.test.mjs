@@ -135,24 +135,45 @@ function payload(now) {
 }
 
 /** Run the page's inline script in the harness and return its scope. */
-/** @param {(p:object)=>object} [xform] reshape the status payload for a case */
-function runPage(mode, xform) {
+/**
+ * @param {(p:object)=>object} [xform] reshape the status payload for a case
+ * @param {(url:string, dflt:Function)=>any} [net] intercept fetch entirely
+ */
+function runPage(mode, xform, net) {
   const page = renderPage({ mode });
   const js = page.slice(page.lastIndexOf('<script>') + 8, page.lastIndexOf('</script>'));
   const { doc, els } = harness();
 
   const calls = [];
-  const fakeFetch = async (url) => {
-    calls.push(String(url));
+  const respond = async (url) => {
     const now = Date.UTC(2026, 8, 21, 14, 0);
     const status = xform ? xform(payload(now)) : payload(now);
-    const body = String(url).includes('/api/logs') ? { lines: [] } : status;
+    // The static page resolves its API base from endpoint.json before it can
+    // fetch anything else. Returning the status payload here (the old
+    // behaviour) left API empty.
+    const body = String(url).includes('endpoint.json')
+      ? { url: 'https://tunnel.example' }
+      : String(url).includes('/api/logs')
+        ? { lines: [] }
+        : status;
     return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const fakeFetch = async (url) => {
+    calls.push(String(url));
+    return net ? net(String(url), respond) : respond(url);
   };
 
   const scope = {
     document: doc,
-    window: { addEventListener() {}, location: { hash: '', pathname: '/', search: '' } },
+    // The page reads `const STATIC = !!window.HAI_STATIC`. Without this the
+    // static mode was never actually exercised - the ['served','static'] loop
+    // ran the served path twice, and the whole endpoint-resolution path (the
+    // one that breaks on a tunnel rotation) had no coverage at all.
+    window: {
+      addEventListener() {},
+      location: { hash: '', pathname: '/', search: '' },
+      HAI_STATIC: mode === 'static',
+    },
     location: { hash: '', pathname: '/', search: '' },
     history: { replaceState() {} },
     localStorage: { getItem: () => 'tok', setItem() {}, removeItem() {} },
@@ -209,6 +230,48 @@ test('a second tick is also clean, so nothing depends on first-run state', async
   const { tick } = runPage('served');
   await tick();
   await tick();
+});
+
+test('a rotated tunnel is recovered without a hard refresh', async () => {
+  // The real failure, seen on 2026-09-21: the tunnel URL changes on every
+  // restart, and GitHub's CDN served the previous endpoint.json for about a
+  // minute afterwards. The page resolved that stale URL successfully - which
+  // set apiReady - then every status fetch hit a dead tunnel. Nothing ever
+  // re-resolved, so the dashboard sat on "connecting" with every panel empty
+  // until the user hard-refreshed.
+  const DEAD = 'https://old-tunnel.example';
+  const LIVE = 'https://new-tunnel.example';
+  let served = DEAD; // what endpoint.json currently advertises
+
+  const net = (url, respond) => {
+    if (url.includes('endpoint.json')) {
+      return { ok: true, status: 200, json: async () => ({ url: served }), text: async () => '' };
+    }
+    if (url.startsWith(DEAD)) throw new TypeError('Failed to fetch'); // 530, tunnel gone
+    return respond(url);
+  };
+
+  const { tick, els, calls } = runPage('static', undefined, net);
+  await tick(); // resolves DEAD, status throws
+  assert.equal(String(els.get('pilltxt').textContent), 'unreachable', 'first tick correctly reports it');
+
+  // The CDN catches up; the page must notice on its own.
+  served = LIVE;
+  await tick();
+
+  assert.equal(
+    String(els.get('pilltxt').textContent),
+    'running',
+    'the page must re-read endpoint.json after a transport failure and recover on its own',
+  );
+  assert.ok(
+    calls.some((u) => u.startsWith(LIVE + '/api/status')),
+    'it must actually call the new tunnel',
+  );
+  assert.ok(
+    calls.filter((u) => u.includes('endpoint.json')).length >= 2,
+    'endpoint.json must be re-read, not resolved once and trusted forever',
+  );
 });
 
 test('the Claude check card paints a verdict, and greys out a stale one', async () => {
