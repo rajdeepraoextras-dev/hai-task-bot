@@ -22,6 +22,26 @@ const TUNNEL_PATH = path.join(DATA_DIR, 'tunnel.json');
 // quick tunnel hostname is always several hyphenated words.
 const URL_RE = /https:\/\/(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com/i;
 const RESTART_MS = 10_000;
+// A quick tunnel can stop routing while cloudflared stays up, so the process
+// exiting is not the only failure worth recovering from.
+const PROBE_EVERY_MS = 60_000;
+const PROBE_TIMEOUT_MS = 12_000;
+// One failure is a blip - the edge is flaky and so is any home connection.
+// Three in a row, a full three minutes, is a dead tunnel.
+const PROBE_FAILS_TO_RECYCLE = 3;
+
+/**
+ * Does this probe response mean the tunnel is still routable?
+ *
+ * A 401 counts as alive: /healthz without a token is SUPPOSED to refuse, and
+ * a refusal still proves Cloudflare reached the bot. The failures that matter
+ * are the edge ones - 502/503/504 and Cloudflare’s own 520-524 family, which
+ * all mean it could not reach the origin. Exported so the rule can be tested
+ * rather than asserted about as source text.
+ */
+export function tunnelAliveFromStatus(status) {
+  return Number.isFinite(status) && status > 0 && status < 500;
+}
 
 /**
  * Start (and keep alive) a quick tunnel to the local dashboard.
@@ -45,6 +65,8 @@ export function startTunnel(config) {
   let stopping = false;
   let lastUrl = null;
   let timer = null;
+  let probeTimer = null;
+  let probeFails = 0;
 
   const announce = async (url) => {
     if (url === lastUrl) return;
@@ -52,6 +74,10 @@ export function startTunnel(config) {
     const full = `${url}/?k=${encodeURIComponent(config.dashboardToken)}`;
     await writeFile(TUNNEL_PATH, JSON.stringify({ url, full, at: Date.now() }, null, 2)).catch(() => {});
     log(`tunnel: up at ${url}`);
+    probeFails = 0;
+    clearInterval(probeTimer);
+    probeTimer = setInterval(() => { probe().catch(() => {}); }, PROBE_EVERY_MS);
+    if (probeTimer.unref) probeTimer.unref();
     // Keep the GitHub Pages copy pointed at this tunnel, so its URL stays the
     // one stable link. Fire-and-forget: the direct link below works regardless.
     if (pagesConfigured(config)) {
@@ -73,6 +99,52 @@ export function startTunnel(config) {
         (stable ? `Stable link — bookmark this one:\n${stable}\n\n` : '') +
         `Direct tunnel link (changes on every restart):\n${full}`,
     ).catch((e) => log('tunnel: telegram announce failed', String(e)));
+  };
+
+  /**
+   * Is the tunnel still routable from the outside?
+   *
+   * Any status counts, 401 included: /healthz without a token is supposed to
+   * refuse, and a refusal still proves Cloudflare reached the bot. Only a
+   * transport failure or a 5xx from the edge means the path is broken.
+   */
+  const probe = async () => {
+    if (stopping || !lastUrl || !child) return;
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), PROBE_TIMEOUT_MS);
+    let ok = false;
+    let detail = "";
+    try {
+      const r = await fetch(`${lastUrl}/healthz`, { signal: ac.signal, headers: { 'user-agent': 'hai-bot-tunnel-probe' } });
+      // 502/503/504/522/523/524 are the edge saying it cannot reach us.
+      ok = tunnelAliveFromStatus(r.status);
+      detail = `HTTP ${r.status}`;
+    } catch (e) {
+      detail = String(e?.name === "AbortError" ? `no answer in ${PROBE_TIMEOUT_MS / 1000}s` : e?.message || e);
+    } finally {
+      clearTimeout(t);
+    }
+
+    if (ok) {
+      if (probeFails) log(`tunnel: reachable again after ${probeFails} failed probe(s)`);
+      probeFails = 0;
+      return;
+    }
+
+    probeFails += 1;
+    log(`tunnel: probe ${probeFails}/${PROBE_FAILS_TO_RECYCLE} failed (${detail})`);
+    if (probeFails < PROBE_FAILS_TO_RECYCLE) return;
+
+    // Killing it lands in child.on("exit"), which respawns after RESTART_MS
+    // and announces the new URL, which republishes endpoint.json.
+    log(`tunnel: unreachable for ${PROBE_FAILS_TO_RECYCLE} probes — recycling cloudflared`);
+    probeFails = 0;
+    lastUrl = null;
+    try {
+      child.kill();
+    } catch (e) {
+      log("tunnel: could not kill cloudflared", String(e));
+    }
   };
 
   const spawnOnce = () => {
@@ -118,6 +190,7 @@ export function startTunnel(config) {
     stop() {
       stopping = true;
       clearTimeout(timer);
+      clearInterval(probeTimer);
       child?.kill();
     },
   };
