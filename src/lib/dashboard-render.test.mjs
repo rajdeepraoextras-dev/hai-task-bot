@@ -110,6 +110,15 @@ function payload(now) {
       minSamplesPerHour: 2, confidence: 'guess', appearedToday: 178, dropsToday: 32,
       bigToday: 3, claimedToday: 4, capturePct: 2.2, lastDropAt: now - 7_800_000, sinceLastDropSec: 7800,
     },
+    runtime: {
+      at: now, tier: 'strike', gapMs: 400, msToDrop: -1200,
+      alert: { gapMs: 1500, why: 'nightly big release', centre: 1095, delta: 3 },
+      hot: false,
+      strikes: { spent: 1, max: 2, off: false },
+      hotStrikes: { spent: 0, max: 2, off: false },
+      lastStrikeVerdict: 'rework-would-trap', lastStrikeAt: now - 5000,
+      ageSec: 0, lastStrikeAgoSec: 5, blindCooldownSec: 0, blindOkAt: null,
+    },
     ciKnown: {},
     ciTracked: [],
     projects: {

@@ -3,6 +3,7 @@ import { launchContext } from './lib/browser.mjs';
 import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
 import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
 import { loadCensus, flushCensus } from './lib/census.mjs';
+import { noteCycle, noteStrike } from './lib/runtime.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
@@ -134,6 +135,19 @@ const run = async () => {
         );
       }
 
+      // Leave the loop's decision where the dashboard can see it. One object
+      // assignment; the alternative is the operator reading the log to find
+      // out whether the strike path is even armed.
+      noteCycle({
+        tier: plan0.tier,
+        gapMs: plan0.gapMs,
+        msToDrop: plan0.msToDrop ?? null,
+        alert: plan0.alert || null,
+        hot,
+        strikes: { spent: strikes, max: config.autoClaim.maxStrikesPerWindow, off: strikesOff },
+        hotStrikes: { spent: hotStrikes, max: config.autoClaim.maxStrikesPerWindow, off: hotStrikesOff },
+      });
+
       const atOrAfterDrop = (plan0.msToDrop ?? 0) <= 0;
       // On-grid: inside the predicted window, from the instant onward. Firing
       // during the lead-in spends the one-per-minute shot on an empty board.
@@ -155,6 +169,7 @@ const run = async () => {
         if (onGridShot) strikes += 1;
         else hotStrikes += 1;
         const verdict = await strikeClaim(page, config, lock.ok);
+        noteStrike(verdict);
         if (verdict !== 'miss') {
           const spent = onGridShot ? strikes : hotStrikes;
           await log(`strike ${spent}/${maxStrikes}${onGridShot ? '' : ' (off-grid)'}: ${verdict}`);

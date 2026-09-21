@@ -9,6 +9,7 @@ import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
 import { claimTuning, peakClaimsInWindow } from './claim.mjs';
 import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './census.mjs';
+import { runtimeSnapshot } from './runtime.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -434,6 +435,7 @@ export async function buildStatus(config) {
   const pollTimes = [];
   // Only present on non-empty boards - which is exactly when they matter.
   const listMs = [];
+  const listWaitMs = [];
   const claimMs = [];
   const health = { polls: 0, errors: 0, rateLimited: 0, claims: 0, restarts: 0, notifies: 0 };
   const hourAgo = now - 3600 * 1000;
@@ -450,6 +452,12 @@ export async function buildStatus(config) {
       }
       const lm = /"listMs":(\d+)/.exec(m[2]);
       if (lm) listMs.push(Number(lm[1]));
+      // Time queued behind OUR OWN rate limiter before the request left the
+      // machine. It has the opposite fix to network time: waitMs means poll
+      // less, netMs means move closer. Without splitting them, the ~1s
+      // reaction time cannot be attributed, and the wrong fix is expensive.
+      const lw = /"listWaitMs":(\d+)/.exec(m[2]);
+      if (lw) listWaitMs.push(Number(lw[1]));
       const cm = /"claimMs":(\d+)/.exec(m[2]);
       if (cm) claimMs.push(Number(cm[1]));
     }
@@ -483,7 +491,19 @@ export async function buildStatus(config) {
     listP50: pct(listMs, 0.5), listP95: pct(listMs, 0.95), listMax: listMs[listMs.length - 1] ?? null,
     claimP50: pct(claimMs, 0.5), claimMax: claimMs[claimMs.length - 1] ?? null,
     samples: listMs.length,
+    // Self-inflicted queueing. check.mjs attaches this only when it exceeds
+    // 5ms, so an empty sample means the limiter never made us wait.
+    waitP50: pct(listWaitMs.slice().sort((a, b) => a - b), 0.5),
+    waitMax: listWaitMs.length ? Math.max(...listWaitMs) : null,
+    waitSamples: listWaitMs.length,
   };
+
+  // What the poll loop is doing right now, and the portal's own cooldown on
+  // the blind path - which silently makes it return 'miss' while in force.
+  out.runtime = runtimeSnapshot(now);
+  const blindOkAt = Number(state.claimNextOkAt) || 0;
+  out.runtime.blindCooldownSec = blindOkAt > now ? Math.ceil((blindOkAt - now) / 1000) : 0;
+  out.runtime.blindOkAt = blindOkAt || null;
 
   // In-memory claim state: a standoff the portal asked for otherwise looks
   // exactly like a quiet board.
