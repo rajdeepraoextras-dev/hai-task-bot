@@ -7,6 +7,7 @@ import { log } from './log.mjs';
 import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
+import { claimTuning } from './claim.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -43,6 +44,49 @@ const IST_DAY = new Intl.DateTimeFormat('en-CA', {
 function localDayKey(ms) {
   // en-CA gives YYYY-MM-DD directly, which is the key format the page expects.
   return IST_DAY.format(new Date(ms));
+}
+
+// Volleys are rare, so the race tally needs a much wider slice of the log
+// than the per-poll tail. Recomputed at most once a minute: a browser
+// polling every few seconds must not drag megabytes off disk each time.
+const RACE_TTL_MS = 60_000;
+const RACE_BYTES = 3 * 1024 * 1024;
+let raceCache = { at: 0, value: null };
+
+const VOLLEY_RE = /volley of (\d+) on .*?— (\d+) won, (\d+) lost/;
+const THROTTLE_RE = /(\d+) of (\d+) posts throttled|every post throttled/;
+
+function pct(sorted, p) {
+  if (!sorted.length) return null;
+  return sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p))];
+}
+
+/** Posts fired vs races won, over as much log as we can cheaply read. */
+async function raceStats(now) {
+  if (raceCache.value && now - raceCache.at < RACE_TTL_MS) return raceCache.value;
+  const lines = await tailLines(LOG_PATH, RACE_BYTES, 200_000);
+  const r = { volleys: 0, posts: 0, won: 0, lost: 0, throttledVolleys: 0, winRate: null, lastWinAt: null, since: null };
+  for (const line of lines) {
+    const m = LINE_RE.exec(line);
+    if (!m) continue;
+    const t = Date.parse(m[1]) || 0;
+    if (r.since === null && t) r.since = t;
+    const v = VOLLEY_RE.exec(m[2]);
+    if (v) {
+      r.volleys += 1;
+      r.posts += Number(v[1]) || 0;
+      r.won += Number(v[2]) || 0;
+      r.lost += Number(v[3]) || 0;
+      if (Number(v[2]) > 0 && t) r.lastWinAt = t;
+      if (THROTTLE_RE.test(m[2])) r.throttledVolleys += 1;
+    } else if (THROTTLE_RE.test(m[2])) {
+      r.throttledVolleys += 1;
+    }
+  }
+  const decided = r.won + r.lost;
+  r.winRate = decided ? Math.round((r.won / decided) * 1000) / 10 : null;
+  raceCache = { at: now, value: r };
+  return r;
 }
 
 async function tailLines(file, maxBytes = 256 * 1024, maxLines = 1500) {
@@ -367,6 +411,9 @@ export async function buildStatus(config) {
 
   let lastPollAt = 0;
   const pollTimes = [];
+  // Only present on non-empty boards - which is exactly when they matter.
+  const listMs = [];
+  const claimMs = [];
   const health = { polls: 0, errors: 0, rateLimited: 0, claims: 0, restarts: 0, notifies: 0 };
   const hourAgo = now - 3600 * 1000;
   for (const line of lines) {
@@ -380,6 +427,10 @@ export async function buildStatus(config) {
         lastPollAt = t;
         out.lastPollSummary = safeJson(m[2].slice(5));
       }
+      const lm = /"listMs":(\d+)/.exec(m[2]);
+      if (lm) listMs.push(Number(lm[1]));
+      const cm = /"claimMs":(\d+)/.exec(m[2]);
+      if (cm) claimMs.push(Number(cm[1]));
     }
     if (t < hourAgo) continue;
     if (kind === 'poll') health.polls += 1;
@@ -402,14 +453,42 @@ export async function buildStatus(config) {
   health.budget = requestBudget(); // portal requests used in the trailing minute
   out.health = health;
 
+  // The listing read, not the claim, is what loses races: 3096ms on the
+  // 2026-09-21T21:00 drop against a ~450ms median, on a board that cleared
+  // in about a second.
+  listMs.sort((a, b) => a - b);
+  claimMs.sort((a, b) => a - b);
+  out.latency = {
+    listP50: pct(listMs, 0.5), listP95: pct(listMs, 0.95), listMax: listMs[listMs.length - 1] ?? null,
+    claimP50: pct(claimMs, 0.5), claimMax: claimMs[claimMs.length - 1] ?? null,
+    samples: listMs.length,
+  };
+
+  // In-memory claim state: a standoff the portal asked for otherwise looks
+  // exactly like a quiet board.
+  try {
+    const t = claimTuning();
+    out.tuning = {
+      ...t,
+      cooldownSecLeft: t.cooldownUntil > now ? Math.ceil((t.cooldownUntil - now) / 1000) : 0,
+    };
+  } catch {
+    out.tuning = null;
+  }
+
+  out.race = await raceStats(now);
+
   // Uptime since the most recent "watch started".
   let startedAt = 0;
   for (const line of lines) {
     const m = LINE_RE.exec(line);
     if (m && /watch started/i.test(m[2])) startedAt = Date.parse(m[1]) || startedAt;
   }
-  out.startedAt = startedAt || null;
-  out.uptimeSec = startedAt ? Math.round((now - startedAt) / 1000) : null;
+  // The log tail holds ~25 minutes, so on a long-lived process the
+  // "watch started" line has scrolled away and this used to report 0m.
+  // The dashboard runs inside the bot, so its own uptime is the answer.
+  out.uptimeSec = Math.round(process.uptime());
+  out.startedAt = startedAt || now - out.uptimeSec * 1000;
 
   out.lastPollAt = lastPollAt;
   out.lastPollAgoSec = lastPollAt ? Math.round((now - lastPollAt) / 1000) : null;
