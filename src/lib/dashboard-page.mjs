@@ -93,8 +93,11 @@ button.power:hover:not(:disabled){background:rgba(255,255,255,.06)}
 .hero-txt{min-width:0;flex:1}
 .hero-main .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.1em;font-weight:500}
 .hero-v{font-size:52px;font-weight:600;letter-spacing:-.035em;line-height:1.02;margin:7px 0 5px;color:var(--fg);
+  white-space:nowrap;
   font-variant-numeric:proportional-nums}
 .hero-v.small{font-size:30px;letter-spacing:-.02em}
+/* "6h 37m" carries more glyphs than an mm:ss clock and must still fit one line. */
+.hero-v.med{font-size:36px;letter-spacing:-.02em}
 .hero-main .sub{font-size:12.5px;color:var(--fg2);line-height:1.5}
 .hero-main .sub b{color:var(--fg);font-weight:600}
 .hero-main.waiting{background:linear-gradient(155deg,rgba(240,169,42,.15),rgba(240,169,42,.04) 55%,transparent),var(--panel);
@@ -528,7 +531,7 @@ function paintHero(){
   $('heroCard').classList.toggle('waiting', !!(cap && cap.atCap));
   if (cap && cap.atCap && cap.nextSlotInSec != null) {
     $('heroK').textContent = '24h allowance spent';
-    $('heroV').className = 'hero-v';
+    $('heroV').className = 'hero-v med';
     $('heroV').textContent = hmsShort(cap.nextSlotInSec);
     $('heroSub').innerHTML = '<b>' + (cap.used ?? 0) + '</b> of ' + cap.cap +
       ' claimed \\u00B7 a slot frees at <b>' + fmtClockSec(cap.nextSlotAt) + '</b>' +
@@ -656,7 +659,7 @@ async function tick(){
   const w = av.windows || [];
   a += w.length
     ? '<div class="scroll"><table><thead><tr><th>Window opened</th><th>Lasted</th><th>Peak</th><th>Claimed</th></tr></thead><tbody>' +
-      w.slice(0,14).map(x =>
+      w.slice(0,8).map(x =>
         '<tr><td>' + fmtTime(x.start) + '</td><td>' + durStr(x.durationMs) + '</td><td>' + x.peak +
         '</td><td class="' + (x.claims ? 'ok' : 'muted') + '">' + (x.claims ? '\\u2713 ' : '') + x.claims + '</td></tr>').join('') +
       '</tbody></table></div>'
@@ -825,7 +828,7 @@ async function tick(){
   $('foot').textContent =
     'log ' + (d.logSizeBytes != null ? (d.logSizeBytes/1048576).toFixed(1) + ' MB' : '?') +
     '  \\u00B7  started ' + (d.startedAt ? fmtTime(d.startedAt) : '?') + ' IST' +
-    '  \\u00B7  heartbeat ' + agoStr(d.lastHeartbeatAt ? Math.round((d.now - d.lastHeartbeatAt)/1000) : null) +
+    '  \\u00B7  last Telegram heartbeat ' + agoStr(d.lastHeartbeatAt ? Math.round((d.now - d.lastHeartbeatAt)/1000) : null) +
     '  \\u00B7  refreshes every 4s' + (STATIC ? '  \\u00B7  via ' + API.replace(/^https?:\\/\\//, '') : '');
 }
 
