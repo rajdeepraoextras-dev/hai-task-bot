@@ -34,5 +34,17 @@
     "repo": "YOUR-GITHUB-USER/hai-bot-dashboard",
     "branch": "main",
     "url": "https://YOUR-GITHUB-USER.github.io/hai-bot-dashboard/"
+  },
+  "pushover": {
+    "token": "PASTE_PUSHOVER_APP_TOKEN",
+    "user": "PASTE_PUSHOVER_USER_KEY",
+    "enabled": true,
+    "priority": 2,
+    "sound": "persistent"
+  },
+  "supabase": {
+    "url": "https://PROJECT.supabase.co",
+    "key": "PASTE_PUBLISHABLE_KEY",
+    "enabled": true
   }
 }

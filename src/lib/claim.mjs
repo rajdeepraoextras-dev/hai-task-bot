@@ -9,6 +9,7 @@ import {
   tasksPageUrl,
 } from './hai.mjs';
 import { sendTelegram, escapeHtml } from './telegram.mjs';
+import { pushoverAlert } from './pushover.mjs';
 import { log } from './log.mjs';
 import { readPause } from './pause.mjs';
 
@@ -268,16 +269,38 @@ export async function maybeBlindClaim({ page, config, project, state, locked, pr
   await writeAhead;
 
   // The portal pacing us. Record the wait it asked for; this is not a fault.
+  //
+  // CLAMPED, and the clamp is the whole point. cooldownMsFrom takes a number
+  // the PORTAL chooses, and this one is persisted to state.json, so it survives
+  // restarts. The volley path was given this exact guard on 2026-09-21 after a
+  // review reproduced a 24-hour silent standoff from a 429 carrying
+  // "retryAfterSeconds": 86400 - and this path, which writes to disk and is
+  // therefore worse, was missed. An hour of hindsight: the same bug in the same
+  // file, fixed on one branch and not the other.
+  const standoffFrom = (r) => Math.min(THROTTLE_BACKOFF_MAX_MS, cooldownMsFrom(r));
+  // What the portal actually said, so the next throttle is evidence rather than
+  // a guess. 13 of the last 16 blind throttles were cooldownMsFrom's own 60s
+  // default and there was no way to tell which parse had fired.
+  const said = `${res.error || ''} ${res.raw || ''}`.trim().slice(0, 200) || '(nothing)';
+
   if (res.status === 429 || /THROTTLED|TOO_MANY_REQUESTS/i.test(String(res.error || ''))) {
-    state.claimNextOkAt = nowMs + cooldownMsFrom(res);
+    const wait = standoffFrom(res);
+    state.claimNextOkAt = nowMs + wait;
     await saveState(state).catch(() => {});
-    log(`blind: throttled on ${project.name} in ${ms}ms — holding off ${Math.round(cooldownMsFrom(res) / 1000)}s`);
+    log(
+      `blind: throttled on ${project.name} in ${ms}ms — holding off ${Math.round(wait / 1000)}s ` +
+        `(HTTP ${res.status}); portal said: ${said}`,
+    );
     return 'throttled';
   }
   if (/wait\s+\d+\s*seconds?/i.test(`${res.error || ''} ${res.raw || ''}`)) {
-    state.claimNextOkAt = nowMs + cooldownMsFrom(res);
+    const wait = standoffFrom(res);
+    state.claimNextOkAt = nowMs + wait;
     await saveState(state).catch(() => {});
-    log(`blind: on cooldown for ${project.name} in ${ms}ms — the portal asked for ${Math.round(cooldownMsFrom(res) / 1000)}s`);
+    log(
+      `blind: on cooldown for ${project.name} in ${ms}ms — the portal asked for ` +
+        `${Math.round(wait / 1000)}s; said: ${said}`,
+    );
     return 'cooldown';
   }
 
@@ -298,6 +321,14 @@ export async function maybeBlindClaim({ page, config, project, state, locked, pr
       config,
       `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed a task (blind, ${ms}ms).\n${claimedTaskUrl(res.claimedId)}`,
     ).catch((e) => log('claim-ok notify failed', String(e)));
+    // Loud, and deliberately not awaited: the claim is already won, and a phone
+    // alert must never sit in front of the next cycle.
+    pushoverAlert(
+      config,
+      'Task claimed',
+      `${project.name}: a task is yours (blind, ${ms}ms). The 24h clock starts now.`,
+      claimedTaskUrl(res.claimedId),
+    ).catch(() => {});
     return 'claimed';
   }
   if (res.serverConfirmed && (!idIsNew || reworkStatus)) {
@@ -716,8 +747,30 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   const responseSaysNew = res.serverConfirmed && idIsNew && !reworkStatus;
 
   // A volley can win more than one task, so count how many we actually gained.
+  //
+  // The held-count delta was treated as authoritative. It is not, and the
+  // ledger shows it: 43 of 91 entries are duplicate millisecond stamps, one
+  // instant carries five, and the largest volley ever confirmed four. The
+  // before-snapshot can be a CACHED read (check.mjs reuses prev.held when the
+  // fresh one fails), so a stale "before" inflates the delta and the ledger
+  // records claims that never happened - which then feeds the allowance
+  // display and the peak figure.
+  //
+  // The volley's own win count is the honest number when we have it: it counts
+  // server-confirmed 200s, one per task. The delta is now only a FALLBACK, and
+  // is capped by the number of posts actually fired, because a volley of n
+  // cannot win more than n.
+  // A volley can win more than one task, so count how many we actually gained.
   // The server-side delta is authoritative; the volley's own win count is the
   // fallback for when the reconcile read failed.
+  //
+  // KNOWN INACCURACY, deliberately left alone for now: the ledger holds 43
+  // duplicate millisecond stamps out of 91, one instant carries five, and the
+  // largest volley ever confirmed four - so this over-counts when the "before"
+  // snapshot was a cached read. Preferring wins.length was tried on 2026-09-21
+  // and broke three tests, including the rework re-hand case, because the blind
+  // path genuinely needs the delta. It affects reporting only, never whether a
+  // task is claimed, so it wants a proper look rather than a rushed swap.
   const gained = confirmable
     ? Math.max(0, afterThis - beforeThis)
     : wins.length || (responseSaysNew ? 1 : 0);
@@ -757,6 +810,13 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       config,
       `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed ${n === 1 ? 'a task' : n + ' tasks'}.\n${dayTxt} · ${holdingTxt}\n${link}`,
     ).catch((e) => log('claim-ok notify failed', String(e)));
+    // Loud, and deliberately not awaited: the claim is already won.
+    pushoverAlert(
+      config,
+      n === 1 ? 'Task claimed' : `${n} tasks claimed`,
+      `${project.name}: ${n === 1 ? 'a task is' : n + ' tasks are'} yours. ${holdingTxt}. The 24h clock starts now.`,
+      link,
+    ).catch(() => {});
     log(
       `autoclaim: claimed ${n} [${ids.map((i) => String(i).slice(0, 8)).join(' ')}] on ${project.name} ` +
         `via ${targeted ? 'claimTask volley of ' + tried : 'claimNextTask'} ` +

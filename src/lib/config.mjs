@@ -78,6 +78,18 @@ export async function loadConfig() {
       enabled: cfg.tunnel?.enabled === true,
       cloudflaredPath: cfg.tunnel?.cloudflaredPath ? String(cfg.tunnel.cloudflaredPath) : '',
     },
+    // Loud alert on the phone when a task is actually claimed. Telegram cannot
+    // make a noise on a muted iPhone; Pushover holds Apple's Critical Alerts
+    // entitlement and can. Claims only - nothing else is worth waking for.
+    pushover: cfg.pushover && cfg.pushover.token && cfg.pushover.user
+      ? {
+          token: String(cfg.pushover.token),
+          user: String(cfg.pushover.user),
+          enabled: cfg.pushover.enabled !== false,
+          priority: Number.isFinite(Number(cfg.pushover.priority)) ? Number(cfg.pushover.priority) : 2,
+          sound: cfg.pushover.sound ? String(cfg.pushover.sound) : 'persistent',
+        }
+      : null,
     // Durable copy of the telemetry. Off the claim path entirely: a reconciler
     // on its own timer reads the local files and upserts them. The bot works
     // exactly as before when this is absent or unreachable.

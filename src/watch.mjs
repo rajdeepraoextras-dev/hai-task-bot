@@ -183,10 +183,17 @@ const run = async () => {
           await log(`strike ${spent}/${maxStrikes}${onGridShot ? '' : ' (off-grid)'}: ${verdict}`);
           // A win, a refusal or a cooldown all mean the remaining strikes on
           // THIS budget would achieve nothing. The other budget is untouched.
-          if (verdict !== 'empty') {
-            if (onGridShot) strikesOff = true;
-            else hotStrikesOff = true;
-          }
+          //
+          // 'empty' now stands the budget down too. It did not, on the theory
+          // that a board might fill a moment later - but measured over 17 real
+          // pairs, the second strike fired ~850ms after an 'empty' first and was
+          // throttled 16 times (94%), each throttle shutting the fastest claim
+          // route for a further 60s. An empty board does not become a full one
+          // in 850ms, so the second shot was buying nothing and costing the
+          // path. A genuinely new batch re-arms the budget via the window/hot
+          // edge, which is the right trigger for trying again.
+          if (onGridShot) strikesOff = true;
+          else hotStrikesOff = true;
         }
         // A win still needs a normal cycle to reconcile the held list and
         // notify. Verdicts decided locally - 'miss' and the rework guard's
