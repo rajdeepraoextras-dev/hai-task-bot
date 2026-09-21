@@ -625,6 +625,24 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
       picks.forEach((id, i) => {
         if (kinds[i] === 'lost') markTaken(id, Date.now());
       });
+
+      // WHERE in the listing each pick sat, and how it went.
+      //
+      // 72% of posts lose to other fellows on ids we cannot tell apart, and
+      // nothing has ever recorded a task's POSITION in the board the portal
+      // handed us. The obvious hypothesis - that every fellow sweeps the head
+      // of the same ordered list, so the tail is less contested - has been
+      // untestable for want of this one line. The picks are shuffled precisely
+      // so we are not all fighting over the head; this is how we find out
+      // whether that helps, and whether it should be a deliberate bias.
+      //
+      // Cheap: an indexOf over a few dozen ids, once per volley, after the
+      // posts have already left.
+      if (picks.length) {
+        const spots = picks.map((id, i) => `${claimableTaskIds.indexOf(id)}:${kinds[i]}`).join(' ');
+        log(`autoclaim: pick positions in a board of ${claimableTaskIds.length} — ${spots}`);
+      }
+
       wins = results.filter((_, i) => kinds[i] === 'won');
       lostCount = kinds.filter((k) => k === 'lost').length;
       throttledCount = kinds.filter((k) => k === 'throttled').length;
