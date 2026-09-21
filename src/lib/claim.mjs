@@ -93,6 +93,32 @@ let lastHintAt = 0;
 // taskId -> epoch ms after which it may be tried again.
 const deadIds = new Map();
 
+/**
+ * Make a noise on the phone, by whatever route is configured.
+ *
+ * Two independent channels, because they solve different halves of it:
+ *   - a claims-only Telegram chat is FREE and already wired. iOS sounds are
+ *     per-chat, so a loud tone there means "a task is yours" and nothing else.
+ *     It breaks through Focus and Do Not Disturb, but not the mute switch.
+ *   - Pushover holds Apple's Critical Alerts entitlement, which is the only
+ *     thing that beats a physically silenced phone.
+ *
+ * Neither is awaited: the claim is already won, and a notification must never
+ * sit in front of the next cycle.
+ */
+function loudClaimAlert(config, title, message, url) {
+  if (config.telegramClaimChatId) {
+    sendTelegram(
+      config,
+      `🔔 <b>${escapeHtml(title)}</b>
+${escapeHtml(message)}${url ? `
+${url}` : ''}`,
+      config.telegramClaimChatId,
+    ).catch((e) => log('claim alert (telegram) failed', String(e)));
+  }
+  pushoverAlert(config, title, message, url).catch(() => {});
+}
+
 /** Remember that the portal says this task already belongs to someone else. */
 function markTaken(id, nowMs) {
   if (id) deadIds.set(id, nowMs + DEAD_ID_TTL_MS);
@@ -317,18 +343,26 @@ export async function maybeBlindClaim({ page, config, project, state, locked, pr
       `blind: CLAIMED ${String(res.claimedId).slice(0, 8)} on ${project.name} in ${ms}ms ` +
         `via claimNextTask, without reading the board (held ${beforeCount} -> ${beforeCount + 1})`,
     );
-    await sendTelegram(
+    // Not awaited, here or at any other notify site in this file. check.mjs
+    // awaits maybeAutoClaim/maybeBlindClaim, so anything awaited in here is
+    // added directly to the poll cycle. sendTelegram retries 3x with an 8s
+    // deadline each plus 1.6s of backoff, so a blackholed api.telegram.org
+    // would hold the bot blind for up to 25.6s starting the instant a task is
+    // won - which is exactly when the rest of that drop is still claimable.
+    // The .catch is what makes dropping the await safe. check.mjs:70 has used
+    // this same form all along.
+    sendTelegram(
       config,
       `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed a task (blind, ${ms}ms).\n${claimedTaskUrl(res.claimedId)}`,
     ).catch((e) => log('claim-ok notify failed', String(e)));
     // Loud, and deliberately not awaited: the claim is already won, and a phone
     // alert must never sit in front of the next cycle.
-    pushoverAlert(
+    loudClaimAlert(
       config,
       'Task claimed',
       `${project.name}: a task is yours (blind, ${ms}ms). The 24h clock starts now.`,
       claimedTaskUrl(res.claimedId),
-    ).catch(() => {});
+    );
     return 'claimed';
   }
   if (res.serverConfirmed && (!idIsNew || reworkStatus)) {
@@ -527,7 +561,7 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   if (ac.dryRun) {
     state.lastClaimAttemptAt = now.getTime();
     await saveState(state);
-    await sendTelegram(
+    sendTelegram(
       config,
       `🔸 <b>${escapeHtml(project.name)}</b> DRY RUN: task available, all limits OK, would auto-claim now (holding ${before.held}${ac.maxConcurrentClaimed > 0 ? '/' + ac.maxConcurrentClaimed : ''}, ${today}${ac.maxClaimsPerDay > 0 ? '/' + ac.maxClaimsPerDay : ''} today).\n${tasksPageUrl(project.id)}`,
     ).catch((e) => log('dryrun notify failed', String(e)));
@@ -824,17 +858,17 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
     const holdingTxt = `holding ${holding}${ac.maxConcurrentClaimed > 0 ? '/' + ac.maxConcurrentClaimed : ''}`;
     const dayTxt =
       ac.maxClaimsPerDay > 0 ? `Today ${today + n}/${ac.maxClaimsPerDay}` : `${in24hBefore + n} in the last 24h`;
-    await sendTelegram(
+    sendTelegram(
       config,
       `✅ <b>${escapeHtml(project.name)}</b>: auto-claimed ${n === 1 ? 'a task' : n + ' tasks'}.\n${dayTxt} · ${holdingTxt}\n${link}`,
     ).catch((e) => log('claim-ok notify failed', String(e)));
     // Loud, and deliberately not awaited: the claim is already won.
-    pushoverAlert(
+    loudClaimAlert(
       config,
       n === 1 ? 'Task claimed' : `${n} tasks claimed`,
       `${project.name}: ${n === 1 ? 'a task is' : n + ' tasks are'} yours. ${holdingTxt}. The 24h clock starts now.`,
       link,
-    ).catch(() => {});
+    );
     log(
       `autoclaim: claimed ${n} [${ids.map((i) => String(i).slice(0, 8)).join(' ')}] on ${project.name} ` +
         `via ${targeted ? 'claimTask volley of ' + tried : 'claimNextTask'} ` +
@@ -861,7 +895,7 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   if (!confirmable) {
     // The claim call errored or its response was lost AND we could not re-read
     // the server count. It may or may not have gone through.
-    await sendTelegram(
+    sendTelegram(
       config,
       `⚠️ <b>${escapeHtml(project.name)}</b>: auto-claim outcome is uncertain (couldn't confirm with the server). Check the portal to see if a task was claimed.\n${tasksPageUrl(project.id)}`,
     ).catch((e) => log('claim-uncertain notify failed', String(e)));
@@ -912,7 +946,7 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   }
 
   const detail = res.error ? `, ${escapeHtml(String(res.error).slice(0, 120))}` : '';
-  await sendTelegram(
+  sendTelegram(
     config,
     `⚠️ <b>${escapeHtml(project.name)}</b>: auto-claim did not take (HTTP ${res.status}${detail}) — server didn't confirm a claim and the task count is unchanged. Nothing claimed.\n${tasksPageUrl(project.id)}`,
   ).catch((e) => log('claim-fail notify failed', String(e)));

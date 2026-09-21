@@ -17,7 +17,15 @@ function worthRetrying(status) {
   return status === 0 || status === 429 || (status >= 500 && status < 600);
 }
 
-export async function sendTelegram(config, text) {
+/**
+ * @param {object} config
+ * @param {string} text
+ * @param {string} [chatId] send somewhere other than the usual chat. Used by
+ *   the claim alert, which goes to its own chat so a loud custom tone can be
+ *   set there WITHOUT making every routine availability ping loud too - iOS
+ *   notification sounds are per-chat, not per-message.
+ */
+export async function sendTelegram(config, text, chatId) {
   const url = `https://api.telegram.org/bot${config.telegramBotToken}/sendMessage`;
   let last = null;
 
@@ -30,7 +38,7 @@ export async function sendTelegram(config, text) {
         signal: ac.signal,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          chat_id: config.telegramChatId,
+          chat_id: chatId || config.telegramChatId,
           text,
           parse_mode: 'HTML',
           disable_web_page_preview: false,

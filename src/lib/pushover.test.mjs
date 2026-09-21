@@ -114,14 +114,31 @@ test('the message is bounded so a long body cannot be rejected', async () => {
   assert.ok(b.message.length <= 1024, 'and the message');
 });
 
-test('the claim path actually calls it, on both routes', async () => {
-  // Wiring, not behaviour: if the import or a call site is lost, the feature is
-  // silently gone and every test above still passes.
+test('both claim routes raise a loud alert, through one helper', async () => {
+  // Wiring, not behaviour: if a call site is lost the feature is silently gone
+  // and every test above still passes.
+  //
+  // Both routes go through loudClaimAlert rather than calling Pushover
+  // directly, so the free channel (a claims-only Telegram chat, where iOS lets
+  // a loud per-chat tone mean "a task is yours") and the paid one cannot drift
+  // apart - a claim must make a noise by whatever route is configured.
   const { readFile } = await import('node:fs/promises');
   const src = await readFile(new URL('./claim.mjs', import.meta.url), 'utf8');
+
   assert.match(src, /import \{ pushoverAlert \} from '\.\/pushover\.mjs';/);
-  const hits = (src.match(/pushoverAlert\(/g) || []).length;
-  assert.equal(hits, 2, `expected both the blind and targeted claim sites to alert, found ${hits}`);
-  // Not awaited: a phone alert must never sit in front of the next cycle.
-  assert.doesNotMatch(src, /await pushoverAlert\(/, 'the alert must not be awaited on the claim path');
+  assert.match(src, /function loudClaimAlert\(config, title, message, url\)/);
+
+  // One definition plus exactly two call sites: the blind and targeted claims.
+  const hits = (src.match(/loudClaimAlert\(/g) || []).length;
+  assert.equal(hits, 3, `expected the helper plus both claim sites, found ${hits}`);
+
+  // The helper must try BOTH channels.
+  const start = src.indexOf('function loudClaimAlert');
+  const body = src.slice(start, src.indexOf('\n}', start));
+  assert.match(body, /config\.telegramClaimChatId/, 'the free channel must be attempted');
+  assert.match(body, /pushoverAlert\(/, 'and the critical-alert channel too');
+
+  // Never awaited: a phone alert must not sit in front of the next cycle.
+  assert.doesNotMatch(src, /await loudClaimAlert\(/, 'the alert must not be awaited on the claim path');
+  assert.doesNotMatch(src, /await pushoverAlert\(/);
 });

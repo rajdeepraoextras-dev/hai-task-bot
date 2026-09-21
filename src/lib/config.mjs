@@ -45,6 +45,12 @@ export async function loadConfig() {
   return {
     telegramBotToken: String(cfg.telegramBotToken),
     telegramChatId: String(cfg.telegramChatId),
+    // Optional second chat that ONLY ever receives claim alerts. iOS custom
+    // notification sounds are per-chat, so this is what lets a loud tone mean
+    // "you have a task" rather than firing on every availability ping. Free,
+    // unlike Pushover - but it cannot beat the physical mute switch, which is
+    // the one thing Apple reserves for the Critical Alerts entitlement.
+    telegramClaimChatId: cfg.telegramClaimChatId ? String(cfg.telegramClaimChatId) : '',
     pollIntervalSeconds,
     headless: cfg.headless !== false,
     browserChannel: cfg.browserChannel ? String(cfg.browserChannel) : undefined,
