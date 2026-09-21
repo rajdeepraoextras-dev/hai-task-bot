@@ -8,6 +8,7 @@ import { PAGE } from './dashboard-page.mjs';
 import { requestBudget } from './hai.mjs';
 import { readPause, setPause } from './pause.mjs';
 import { claimTuning } from './claim.mjs';
+import { censusSummary } from './census.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -477,6 +478,14 @@ export async function buildStatus(config) {
   }
 
   out.race = await raceStats(now);
+
+  // Is a batch fresh work, or the same tasks coming round again? Recorded on
+  // the poll path; this only reads what is already in memory.
+  try {
+    out.census = censusSummary(now);
+  } catch {
+    out.census = null;
+  }
 
   // Uptime since the most recent "watch started".
   let startedAt = 0;

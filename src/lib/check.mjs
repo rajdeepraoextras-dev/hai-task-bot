@@ -14,6 +14,7 @@ import {
 } from './hai.mjs';
 import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation } from './claim.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
+import { recordSighting } from './census.mjs';
 
 const SESSION_ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
 const RENOTIFY_COOLDOWN_MS = 10 * 60 * 1000; // don't repeat the same "available" ping within 10 min
@@ -146,6 +147,12 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   const newTasks = heldIds ? res.tasks.filter((t) => !heldIds.has(taskKey(t))) : res.tasks;
   const keys = newTasks.map(taskKey);
   const newKeys = new Set(keys.filter((k) => !prevKeys.has(k)));
+
+  // Record what was on the board before racing for it. The listing is read on
+  // every poll and then discarded, so without this there is no way to tell
+  // whether a batch is fresh work or the same tasks coming round again.
+  // In-memory only here; the write is debounced and happens off this path.
+  if (res.tasks.length > 0) recordSighting(res.tasks, taskKey, Date.now());
 
   // Run auto-claim first — its verdict drives what (if anything) we notify.
   let claimResult;

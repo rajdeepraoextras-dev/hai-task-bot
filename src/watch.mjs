@@ -2,6 +2,7 @@ import { loadConfig } from './lib/config.mjs';
 import { launchContext } from './lib/browser.mjs';
 import { acquireClaimLock, refreshClaimLock } from './lib/lock.mjs';
 import { runCheck, maybeHeartbeat, strikeClaim } from './lib/check.mjs';
+import { loadCensus, flushCensus } from './lib/census.mjs';
 import { sendTelegram, escapeHtml } from './lib/telegram.mjs';
 import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
@@ -41,6 +42,10 @@ const run = async () => {
   };
   process.on('SIGINT', () => stop('SIGINT'));
   process.on('SIGTERM', () => stop('SIGTERM'));
+
+  // Bring the task census in before the first poll, so a restart does not
+  // start counting every task as newly seen.
+  await loadCensus();
 
   await log(
     `watch started — every ${config.pollIntervalSeconds}s${
@@ -168,6 +173,8 @@ const run = async () => {
       // the per-cycle poll line.
       const { schedule: _omit, ...loggable } = summary;
       await log('poll', loggable);
+      // Debounced inside; a no-op on most cycles.
+      await flushCensus(Date.now()).catch(() => {});
       await maybeHeartbeat(config);
       if (consecutiveFailures > 0) await log(`recovered after ${consecutiveFailures} failed cycle(s)`);
       consecutiveFailures = 0;
