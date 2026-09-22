@@ -280,22 +280,21 @@ test('the network card grades the link, and never shows green without data', asy
   // TypeError shipped.
   const net = (o) => ({ enabled: true, samples: 40, windowSec: 600, ageSec: 3, ...o });
 
-  let r = runPage('served', (p) => ({ ...p, net: net({ grade: 'good', p50: 41, p95: 56, jitter: 15, lossPct: 0 }) }));
+  let r = runPage('served', (p) => ({ ...p, net: net({ grade: 'good', p50: 150, p95: 210, jitter: 60, lossPct: 0, stallPct: 0, stallMs: 1000 }) }));
   await r.tick();
   assert.ok(r.els.get('netCard'), '#netCard was never touched');
   assert.match(String(r.els.get('netCard').className), /v-good/);
   assert.match(String(r.els.get('netBadge').textContent), /good/);
-  assert.ok(String(r.els.get('netMetrics').innerHTML).includes('41 ms'), 'latency renders');
-  assert.ok(String(r.els.get('netMetrics').innerHTML).includes('15 ms'), 'jitter renders');
+  assert.ok(String(r.els.get('netMetrics').innerHTML).includes('150 ms'), 'typical latency renders');
 
-  // The case that actually cost tasks: low average, vicious tail.
-  r = runPage('served', (p) => ({ ...p, net: net({ grade: 'poor', p50: 107, p95: 291, jitter: 184, lossPct: 0 }) }));
+  // The case that actually cost tasks: healthy median, frequent stalls.
+  r = runPage('served', (p) => ({ ...p, net: net({ grade: 'poor', p50: 140, p95: 2200, jitter: 2060, lossPct: 0, stallPct: 25, stallMs: 1000 }) }));
   await r.tick();
   assert.match(String(r.els.get('netCard').className), /v-poor/);
   assert.match(
     String(r.els.get('netNotes').innerHTML),
-    /jitter/i,
-    'a bad tail must be called out, not hidden behind a healthy-looking average',
+    /25% of requests took over/i,
+    'the number that drove the grade must be stated, not hidden behind a healthy-looking median',
   );
 
   // No grade yet must never paint green.

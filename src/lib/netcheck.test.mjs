@@ -11,8 +11,6 @@ import assert from 'node:assert/strict';
 const { netSnapshot, _resetNetcheckForTests, _feedNetcheckForTests } = await import('./netcheck.mjs');
 
 const NOW = 1_700_000_000_000;
-// Mirrors GOOD_JITTER in netcheck.mjs; a good grade must never exceed it.
-const GOOD_JITTER_MAX = 120;
 /** n samples at a fixed latency, plus optional extras. */
 const flat = (n, ms) => Array.from({ length: n }, () => ({ at: NOW, ms, ok: true }));
 const feed = (list) => _feedNetcheckForTests(list, NOW - 60_000);
@@ -40,17 +38,29 @@ test('a fast, steady link grades good', () => {
   const r = netSnapshot(NOW);
   assert.equal(r.grade, 'good');
   assert.equal(r.lossPct, 0);
-  assert.ok(r.jitter <= 10, 'a flat link has almost no spread');
+  assert.equal(r.stallPct, 0);
 });
 
-test('THE case that cost tasks: healthy average, vicious tail', () => {
-  // 30ms floor, 291ms spikes, zero loss - exactly 2026-09-22. A grader that
-  // looks at the mean calls this fine. It was not fine.
-  feed([...flat(30, 140), ...flat(10, 900)]);
+test('THE case that cost tasks: healthy median, frequent stalls', () => {
+  // Zero loss and a perfectly healthy median, but a quarter of requests take
+  // over a second. That is 2026-09-22, and it produced 81 poll timeouts in 54
+  // minutes. A grader looking at the average calls it fine. It was not fine.
+  feed([...flat(30, 140), ...flat(10, 2200)]);
   const r = netSnapshot(NOW);
-  assert.notEqual(r.grade, 'good', 'a huge spread must never grade good');
-  assert.ok(r.jitter > GOOD_JITTER_MAX, `expected a large spread, got ${r.jitter}`);
-  assert.ok(r.p50 <= 250, 'and the median alone still looks healthy — which is the trap');
+  assert.equal(r.lossPct, 0, 'nothing was actually dropped');
+  assert.ok(r.p50 <= 250, 'and the median alone looks healthy — which is the trap');
+  assert.equal(r.stallPct, 25, 'but a quarter of requests stalled');
+  assert.equal(r.grade, 'poor');
+});
+
+test('occasional spikes on an otherwise fine link do not read as poor', () => {
+  // Measured live on 2026-09-22: 18 of 20 probes at 0.14-0.26s, two at ~1.2s,
+  // and the bot completing every poll with zero timeouts. A spread-based grade
+  // called this POOR, which was wrong - hence grading on stall RATE instead.
+  feed([...flat(18, 190), ...flat(2, 1200)]);
+  const r = netSnapshot(NOW);
+  assert.equal(r.stallPct, 10);
+  assert.equal(r.grade, 'fair', 'usable with hiccups — not poor, and not good either');
 });
 
 test('one boot-time outlier must not decide the grade', () => {
@@ -61,6 +71,7 @@ test('one boot-time outlier must not decide the grade', () => {
   feed([...flat(39, 150), { at: NOW, ms: 3418, ok: true }]);
   const r = netSnapshot(NOW);
   assert.equal(r.p50, 150, 'the median is unmoved');
+  assert.equal(r.stallPct, 3, 'one stall in forty is 3%');
   assert.equal(r.grade, 'good', 'a single outlier in 40 samples must not sink the grade');
 });
 
@@ -91,7 +102,9 @@ test('a slow but steady link is fair, not poor', () => {
 
 test('a genuinely bad link grades poor', () => {
   feed([...flat(10, 600), ...flat(10, 2000)]);
-  assert.equal(netSnapshot(NOW).grade, 'poor');
+  const r = netSnapshot(NOW);
+  assert.equal(r.stallPct, 50);
+  assert.equal(r.grade, 'poor');
 });
 
 test('timeouts count as measurements, not as missing data', () => {

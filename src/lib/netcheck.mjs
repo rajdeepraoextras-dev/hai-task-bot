@@ -38,17 +38,24 @@ const MIN_SAMPLES = 20;
 // Thresholds calibrated against what THIS probe measures, which is not what
 // ping measures. Probes are 10s apart and undici's keep-alive has expired by
 // then, so every sample pays a fresh DNS + TCP + TLS handshake: measured on
-// 2026-09-22, a healthy link gives ~130-150ms here while ICMP to the same host
+// 2026-09-22, a healthy link gives ~150-200ms here while ICMP to the same host
 // gives ~40ms. Calibrating these from ping numbers graded a perfectly good
-// link as "fair" — the first cut of this file did exactly that.
+// link "fair" - the first cut of this file did exactly that.
 //
-// Jitter is deliberately the tighter gate. A handshake is three round trips,
-// so it amplifies an unstable link: the 261ms ICMP spread seen earlier that
-// day shows up far larger here, which is the sensitivity we want.
+// The grade is NOT built on p95 - p50. That was the second mistake: on a link
+// where ~10% of requests legitimately spike (measured: 18 of 20 samples at
+// 0.14-0.26s, two at ~1.2s), a spread-based grade is pinned by whatever the
+// worst sample happened to be, and at small n the p95 IS that sample. It read
+// POOR while the bot completed every poll with zero timeouts.
+//
+// What matters is how OFTEN a request stalls long enough to lose a race, so
+// that is what is measured. A stall is a full second - four to six times the
+// normal round trip, and long enough that a board can clear inside it.
+const STALL_MS = 1_000;
 const GOOD_P50 = 250;
-const GOOD_JITTER = 120;
+const GOOD_STALL_PCT = 5;
 const FAIR_P50 = 500;
-const FAIR_JITTER = 300;
+const FAIR_STALL_PCT = 20;
 
 let samples = []; // { at, ms, ok }
 let timer = null;
@@ -97,12 +104,15 @@ export function netSnapshot(now = Date.now()) {
   const p95 = pct(ms, 0.95);
   const jitter = p50 != null && p95 != null ? p95 - p50 : null;
   const lossPct = Math.round((failed / samples.length) * 100);
+  // Timeouts are stalls too - the worst kind - so count them in both.
+  const stalls = samples.filter((x) => !x.ok || x.ms >= STALL_MS).length;
+  const stallPct = Math.round((stalls / samples.length) * 100);
 
   // Any real loss outranks the latency numbers: a dropped request is a poll
   // that saw nothing, which is the failure that actually costs tasks.
   let grade = 'poor';
-  if (lossPct === 0 && p50 != null && p50 <= GOOD_P50 && jitter <= GOOD_JITTER) grade = 'good';
-  else if (lossPct <= 5 && p50 != null && p50 <= FAIR_P50 && jitter <= FAIR_JITTER) grade = 'fair';
+  if (lossPct === 0 && p50 != null && p50 <= GOOD_P50 && stallPct <= GOOD_STALL_PCT) grade = 'good';
+  else if (lossPct <= 5 && p50 != null && p50 <= FAIR_P50 && stallPct <= FAIR_STALL_PCT) grade = 'fair';
 
   return {
     enabled: true,
@@ -111,6 +121,8 @@ export function netSnapshot(now = Date.now()) {
     p95,
     jitter,
     lossPct,
+    stallPct,
+    stallMs: STALL_MS,
     samples: samples.length,
     windowSec: Math.round((KEEP * PROBE_EVERY_MS) / 1000),
     lastAt: samples.length ? new Date(samples[samples.length - 1].at).toISOString() : null,
