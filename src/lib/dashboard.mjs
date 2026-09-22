@@ -10,7 +10,7 @@ import { readPause, setPause } from './pause.mjs';
 import { claimTuning, peakClaimsInWindow } from './claim.mjs';
 import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './census.mjs';
 import { runtimeSnapshot } from './runtime.mjs';
-import { readClaudeCheck } from './claude-check.mjs';
+import { netSnapshot, startNetcheck } from './netcheck.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -574,9 +574,10 @@ export async function buildStatus(config) {
     out.logSizeBytes = null;
   }
 
-  // The written verdict. It reports its own age, so a card left behind by a
-  // session that stopped checking shows as stale rather than as reassurance.
-  out.claudeCheck = await readClaudeCheck(now);
+  // Link health right now. Measured by our own probe rather than read out of
+  // the poll log, because listMs only exists on a non-empty board and the
+  // board is empty most of the time.
+  out.net = netSnapshot(now);
 
   return out;
 }
@@ -652,6 +653,7 @@ export function startDashboard(config) {
   const host = config?.dashboardHost || '127.0.0.1';
   const token = config?.dashboardToken || '';
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  startNetcheck(); // own timer, neutral endpoint, never touches the portal budget
   const allowOrigins = Array.isArray(config?.dashboardAllowOrigins) ? config.dashboardAllowOrigins : [];
 
   if (!loopback && !token) {

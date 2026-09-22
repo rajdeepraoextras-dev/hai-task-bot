@@ -274,41 +274,36 @@ test('a rotated tunnel is recovered without a hard refresh', async () => {
   );
 });
 
-test('the Claude check card paints a verdict, and greys out a stale one', async () => {
-  // The populated branch is the one the default payload never reaches, and a
-  // throw in it would kill every panel below it - which is exactly how the
-  // rhythm-bars TypeError shipped.
-  const fresh = (now) => ({
-    present: true,
-    at: new Date(now - 120_000).toISOString(),
-    ageMs: 120_000,
-    stale: false,
-    abandoned: false,
-    verdict: 'ok',
-    headline: 'Bot healthy, claiming normally',
-    notes: ['0 throttles since the restart', 'poll rate 25/min'],
-    metrics: { polls: 25, throttles: 0 },
-    nextAt: new Date(now + 3_600_000).toISOString(),
-  });
+test('the network card grades the link, and never shows green without data', async () => {
+  // The populated branch is one the default payload never reaches, and a throw
+  // in it would kill every panel below - which is how the rhythm-bars
+  // TypeError shipped.
+  const net = (o) => ({ enabled: true, samples: 40, windowSec: 600, ageSec: 3, ...o });
 
-  let r = runPage('served', (p) => ({ ...p, claudeCheck: fresh(p.now) }));
+  let r = runPage('served', (p) => ({ ...p, net: net({ grade: 'good', p50: 41, p95: 56, jitter: 15, lossPct: 0 }) }));
   await r.tick();
-  assert.ok(r.els.get('ccheckCard'), '#ccheckCard was never touched');
-  assert.match(String(r.els.get('ccheckCard').className), /v-ok/, 'a fresh ok verdict paints green');
-  assert.match(String(r.els.get('ccHeadline').textContent), /Bot healthy/);
-  assert.ok(String(r.els.get('ccMetrics').innerHTML).includes('25'), 'metrics render');
-  assert.equal((String(r.els.get('ccNotes').innerHTML).match(/<li>/g) || []).length, 2);
+  assert.ok(r.els.get('netCard'), '#netCard was never touched');
+  assert.match(String(r.els.get('netCard').className), /v-good/);
+  assert.match(String(r.els.get('netBadge').textContent), /good/);
+  assert.ok(String(r.els.get('netMetrics').innerHTML).includes('41 ms'), 'latency renders');
+  assert.ok(String(r.els.get('netMetrics').innerHTML).includes('15 ms'), 'jitter renders');
 
-  // The property that matters: an old verdict must not still read as green.
-  r = runPage('served', (p) => ({
-    ...p,
-    claudeCheck: { ...fresh(p.now), ageMs: 5 * 60 * 60 * 1000, stale: true, abandoned: true },
-  }));
+  // The case that actually cost tasks: low average, vicious tail.
+  r = runPage('served', (p) => ({ ...p, net: net({ grade: 'poor', p50: 107, p95: 291, jitter: 184, lossPct: 0 }) }));
   await r.tick();
-  const cls = String(r.els.get('ccheckCard').className);
-  assert.match(cls, /v-stale/, 'an abandoned verdict must be greyed');
-  assert.doesNotMatch(cls, /v-ok/, 'and must NOT still be green');
-  assert.match(String(r.els.get('ccBadge').textContent), /stale/i);
+  assert.match(String(r.els.get('netCard').className), /v-poor/);
+  assert.match(
+    String(r.els.get('netNotes').innerHTML),
+    /jitter/i,
+    'a bad tail must be called out, not hidden behind a healthy-looking average',
+  );
+
+  // No grade yet must never paint green.
+  r = runPage('served', (p) => ({ ...p, net: { enabled: true, grade: null, samples: 2, warmingUp: true } }));
+  await r.tick();
+  const cls = String(r.els.get('netCard').className);
+  assert.match(cls, /v-unknown/);
+  assert.doesNotMatch(cls, /v-good/, 'two samples is not evidence of a good link');
 });
 
 test('the rhythm bars are built from the hourly array, not the active-hours string', async () => {

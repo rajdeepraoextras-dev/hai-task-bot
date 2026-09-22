@@ -1,0 +1,100 @@
+// Grading the link.
+//
+// The failure this exists to catch is a card that reads "good" while the link
+// is quietly losing tasks. On 2026-09-22 the connection held 0% packet loss
+// and a 30ms floor while spiking to 291ms; average latency looked healthy the
+// whole time, and it produced 81 poll timeouts in 54 minutes. So the grade has
+// to be driven by the tail and by loss, never by the average alone.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+const { netSnapshot, _resetNetcheckForTests, _feedNetcheckForTests } = await import('./netcheck.mjs');
+
+const NOW = 1_700_000_000_000;
+// Mirrors GOOD_JITTER in netcheck.mjs; a good grade must never exceed it.
+const GOOD_JITTER_MAX = 120;
+/** n samples at a fixed latency, plus optional extras. */
+const flat = (n, ms) => Array.from({ length: n }, () => ({ at: NOW, ms, ok: true }));
+const feed = (list) => _feedNetcheckForTests(list, NOW - 60_000);
+
+test('it says nothing at all until the probe has run', () => {
+  _resetNetcheckForTests();
+  const r = netSnapshot(NOW);
+  assert.equal(r.enabled, false, 'an unstarted probe must not produce a grade');
+});
+
+test('too few samples is reported as warming up, never as a grade', () => {
+  // Two fast samples is not evidence of a good link.
+  feed(flat(2, 30));
+  const r = netSnapshot(NOW);
+  assert.equal(r.enabled, true);
+  assert.equal(r.grade, null);
+  assert.equal(r.warmingUp, true);
+});
+
+test('a fast, steady link grades good', () => {
+  // ~140ms is what a healthy link measures through a fresh TLS handshake,
+  // which is what this probe pays every time. Grading that "fair" was the
+  // first version's bug.
+  feed(flat(20, 140));
+  const r = netSnapshot(NOW);
+  assert.equal(r.grade, 'good');
+  assert.equal(r.lossPct, 0);
+  assert.ok(r.jitter <= 10, 'a flat link has almost no spread');
+});
+
+test('THE case that cost tasks: healthy average, vicious tail', () => {
+  // 30ms floor, 291ms spikes, zero loss - exactly 2026-09-22. A grader that
+  // looks at the mean calls this fine. It was not fine.
+  feed([...flat(30, 140), ...flat(10, 900)]);
+  const r = netSnapshot(NOW);
+  assert.notEqual(r.grade, 'good', 'a huge spread must never grade good');
+  assert.ok(r.jitter > GOOD_JITTER_MAX, `expected a large spread, got ${r.jitter}`);
+  assert.ok(r.p50 <= 250, 'and the median alone still looks healthy — which is the trap');
+});
+
+test('any real packet loss outranks good latency', () => {
+  // Fast when it answers, but one in ten probes got nothing. A dropped request
+  // is a poll that saw no board.
+  feed([...flat(36, 140), ...Array.from({ length: 4 }, () => ({ at: NOW, ms: 5000, ok: false }))]);
+  const r = netSnapshot(NOW);
+  assert.equal(r.lossPct, 10);
+  assert.notEqual(r.grade, 'good', 'loss must disqualify a good grade however fast the rest is');
+});
+
+test('a slow but steady link is fair, not poor', () => {
+  // Consistently mediocre is survivable; it is the unpredictability that kills.
+  feed(flat(20, 420));
+  const r = netSnapshot(NOW);
+  assert.equal(r.grade, 'fair');
+});
+
+test('a genuinely bad link grades poor', () => {
+  feed([...flat(10, 600), ...flat(10, 2000)]);
+  assert.equal(netSnapshot(NOW).grade, 'poor');
+});
+
+test('timeouts count as measurements, not as missing data', () => {
+  // The tail is the signal. Dropping failed probes from the stats would make
+  // a link look better the worse it got.
+  feed(Array.from({ length: 20 }, (_, i) => ({ at: NOW, ms: i < 10 ? 30 : 5000, ok: i < 10 })));
+  const r = netSnapshot(NOW);
+  assert.equal(r.lossPct, 50);
+  assert.equal(r.grade, 'poor');
+});
+
+test('the probe never touches the portal or the claim path', async () => {
+  // Wiring, not behaviour: a probe aimed at the portal would spend read budget
+  // that the claimer needs, and a probe on the poll loop would delay a claim.
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('./netcheck.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /joinhandshake/, 'the probe must not hit the portal');
+  assert.match(src, /setInterval\(/, 'it runs on its own timer');
+  assert.match(src, /AbortController/, 'and every probe has a deadline');
+  assert.match(src, /unref/, 'the timer must not hold the process open');
+});
+
+test('the snapshot is cheap and never throws on junk', () => {
+  feed([{ at: NOW, ms: NaN, ok: true }, ...flat(5, 50)]);
+  assert.doesNotThrow(() => netSnapshot(NOW));
+});

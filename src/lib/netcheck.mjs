@@ -1,0 +1,143 @@
+// Is the connection good enough to win a race right now?
+//
+// This is not a speed test. Bandwidth is irrelevant here - the bot moves a few
+// KB per poll. What decides whether a task is won is LATENCY, and specifically
+// the tail of it: on 2026-09-22 the link showed 0% packet loss and a 30ms
+// floor while spiking to 291ms, and that jitter alone produced 81 poll
+// timeouts in 54 minutes and five tunnel recycles. Average latency looked
+// fine the whole time. So this measures the spread, not the average.
+//
+// The existing latency panel reads listMs out of the poll log, which the bot
+// only records on a NON-EMPTY board. That is the right signal for "how fast
+// was that race" and useless for "how is the link right now", because the
+// board is empty most of the time. Hence a probe of our own.
+//
+// Cost control: the portal read path is rate-limited and a claim is decided in
+// about a second, so this must never spend portal budget or sit in front of a
+// poll. It probes a neutral endpoint on its own timer, and every failure is
+// swallowed.
+import { log } from './log.mjs';
+
+// Cloudflare's trace endpoint: tiny response, anycast, no auth, and not the
+// portal - so a sample costs nothing we care about.
+const PROBE_URL = 'https://1.1.1.1/cdn-cgi/trace';
+const PROBE_EVERY_MS = 15_000;
+const PROBE_TIMEOUT_MS = 5_000;
+// 40 samples at 15s is a 10-minute window: long enough for a stable p95, short
+// enough that the card reflects now rather than an hour ago.
+const KEEP = 40;
+
+// Thresholds calibrated against what THIS probe measures, which is not what
+// ping measures. Probes are 15s apart and undici's keep-alive has long since
+// expired, so every sample pays a fresh DNS + TCP + TLS handshake: measured on
+// 2026-09-22, a healthy link gives ~130-150ms here while ICMP to the same host
+// gives ~40ms. Calibrating these from ping numbers graded a perfectly good
+// link as "fair" — the first cut of this file did exactly that.
+//
+// Jitter is deliberately the tighter gate. A handshake is three round trips,
+// so it amplifies an unstable link: the 261ms ICMP spread seen earlier that
+// day shows up far larger here, which is the sensitivity we want.
+const GOOD_P50 = 250;
+const GOOD_JITTER = 120;
+const FAIR_P50 = 500;
+const FAIR_JITTER = 300;
+
+let samples = []; // { at, ms, ok }
+let timer = null;
+let started = 0;
+
+const pct = (sorted, p) =>
+  sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : null;
+
+async function probeOnce(now = Date.now()) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), PROBE_TIMEOUT_MS);
+  const t0 = Date.now();
+  try {
+    const r = await fetch(PROBE_URL, { signal: ac.signal, cache: 'no-store' });
+    // Drain the body so the timing covers a complete exchange, not just headers.
+    await r.text().catch(() => '');
+    record({ at: now, ms: Date.now() - t0, ok: r.ok || r.status > 0 });
+  } catch {
+    // A timeout IS the measurement we care about - the tail that loses races.
+    record({ at: now, ms: PROBE_TIMEOUT_MS, ok: false });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function record(s) {
+  samples.push(s);
+  if (samples.length > KEEP) samples.splice(0, samples.length - KEEP);
+}
+
+/**
+ * Grade the link. Returns null when there is not enough data to be honest -
+ * a card that says "good" off two samples is worse than one that says nothing.
+ */
+export function netSnapshot(now = Date.now()) {
+  if (!started) return { enabled: false };
+  const usable = samples.filter((s) => s.ok);
+  const failed = samples.length - usable.length;
+
+  if (samples.length < 4) {
+    return { enabled: true, grade: null, samples: samples.length, warmingUp: true };
+  }
+
+  const ms = usable.map((s) => s.ms).sort((a, b) => a - b);
+  const p50 = pct(ms, 0.5);
+  const p95 = pct(ms, 0.95);
+  const jitter = p50 != null && p95 != null ? p95 - p50 : null;
+  const lossPct = Math.round((failed / samples.length) * 100);
+
+  // Any real loss outranks the latency numbers: a dropped request is a poll
+  // that saw nothing, which is the failure that actually costs tasks.
+  let grade = 'poor';
+  if (lossPct === 0 && p50 != null && p50 <= GOOD_P50 && jitter <= GOOD_JITTER) grade = 'good';
+  else if (lossPct <= 5 && p50 != null && p50 <= FAIR_P50 && jitter <= FAIR_JITTER) grade = 'fair';
+
+  return {
+    enabled: true,
+    grade,
+    p50,
+    p95,
+    jitter,
+    lossPct,
+    samples: samples.length,
+    windowSec: Math.round((KEEP * PROBE_EVERY_MS) / 1000),
+    lastAt: samples.length ? new Date(samples[samples.length - 1].at).toISOString() : null,
+    ageSec: samples.length ? Math.round((now - samples[samples.length - 1].at) / 1000) : null,
+  };
+}
+
+/** Begin probing on our own timer. Never blocks the poll loop. */
+export function startNetcheck() {
+  if (timer) return { stop() {} };
+  started = Date.now();
+  samples = [];
+  probeOnce().catch(() => {});
+  timer = setInterval(() => {
+    probeOnce().catch(() => {});
+  }, PROBE_EVERY_MS);
+  if (timer.unref) timer.unref();
+  log(`netcheck: probing every ${PROBE_EVERY_MS / 1000}s — link latency and jitter, off the portal budget`);
+  return {
+    stop() {
+      clearInterval(timer);
+      timer = null;
+      started = 0;
+    },
+  };
+}
+
+/** Test hooks. */
+export function _resetNetcheckForTests() {
+  clearInterval(timer);
+  timer = null;
+  samples = [];
+  started = 0;
+}
+export function _feedNetcheckForTests(list, startedAt = 1) {
+  started = startedAt;
+  samples = list.slice(-KEEP);
+}
