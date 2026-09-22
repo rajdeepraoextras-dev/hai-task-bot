@@ -21,15 +21,23 @@ import { log } from './log.mjs';
 // Cloudflare's trace endpoint: tiny response, anycast, no auth, and not the
 // portal - so a sample costs nothing we care about.
 const PROBE_URL = 'https://1.1.1.1/cdn-cgi/trace';
-const PROBE_EVERY_MS = 15_000;
+const PROBE_EVERY_MS = 10_000;
 const PROBE_TIMEOUT_MS = 5_000;
-// 40 samples at 15s is a 10-minute window: long enough for a stable p95, short
-// enough that the card reflects now rather than an hour ago.
-const KEEP = 40;
+// 60 samples at 10s is a 10-minute window: recent enough to mean "now", long
+// enough that p95 is a real percentile.
+const KEEP = 60;
+
+// Do not grade a tail off a handful of samples. With n below about 20,
+// sorted[floor(n*0.95)] IS the maximum, so one outlier decides the grade - and
+// the first probes after a restart are exactly when outliers happen, because
+// Chromium is launching and loading the portal at the same time. Seen on
+// 2026-09-22: five samples, p50 173ms (matching curl to the same host) but one
+// 3418ms boot sample, graded "poor" on a link that was fine.
+const MIN_SAMPLES = 20;
 
 // Thresholds calibrated against what THIS probe measures, which is not what
-// ping measures. Probes are 15s apart and undici's keep-alive has long since
-// expired, so every sample pays a fresh DNS + TCP + TLS handshake: measured on
+// ping measures. Probes are 10s apart and undici's keep-alive has expired by
+// then, so every sample pays a fresh DNS + TCP + TLS handshake: measured on
 // 2026-09-22, a healthy link gives ~130-150ms here while ICMP to the same host
 // gives ~40ms. Calibrating these from ping numbers graded a perfectly good
 // link as "fair" — the first cut of this file did exactly that.
@@ -80,8 +88,8 @@ export function netSnapshot(now = Date.now()) {
   const usable = samples.filter((s) => s.ok);
   const failed = samples.length - usable.length;
 
-  if (samples.length < 4) {
-    return { enabled: true, grade: null, samples: samples.length, warmingUp: true };
+  if (samples.length < MIN_SAMPLES) {
+    return { enabled: true, grade: null, samples: samples.length, need: MIN_SAMPLES, warmingUp: true };
   }
 
   const ms = usable.map((s) => s.ms).sort((a, b) => a - b);

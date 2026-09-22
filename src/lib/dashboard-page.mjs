@@ -900,8 +900,8 @@ async function tick(){
   } else if (!nt.grade) {
     netCard.className = 'card netcard v-unknown';
     $('netBadge').textContent = 'wait';
-    $('netWhen').textContent = (nt.samples || 0) + ' of 4 samples';
-    $('netHeadline').textContent = 'Measuring the link…';
+    $('netWhen').textContent = (nt.samples || 0) + ' of ' + (nt.need || 20) + ' samples';
+    $('netHeadline').textContent = 'Measuring the link… a tail needs enough samples to mean anything.';
     $('netMetrics').innerHTML = '';
     $('netNotes').innerHTML = '';
   } else {

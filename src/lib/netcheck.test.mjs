@@ -53,6 +53,26 @@ test('THE case that cost tasks: healthy average, vicious tail', () => {
   assert.ok(r.p50 <= 250, 'and the median alone still looks healthy — which is the trap');
 });
 
+test('one boot-time outlier must not decide the grade', () => {
+  // Exactly what happened on the first live run: Chromium was launching while
+  // the probe fired, giving a single 3418ms sample against a 173ms median. At
+  // five samples p95 IS the maximum, so that one reading graded a healthy link
+  // "poor". With a full window it has to wash out.
+  feed([...flat(39, 150), { at: NOW, ms: 3418, ok: true }]);
+  const r = netSnapshot(NOW);
+  assert.equal(r.p50, 150, 'the median is unmoved');
+  assert.equal(r.grade, 'good', 'a single outlier in 40 samples must not sink the grade');
+});
+
+test('but a handful of samples grades nothing at all', () => {
+  // The same outlier, with too little around it to judge.
+  feed([...flat(4, 150), { at: NOW, ms: 3418, ok: true }]);
+  const r = netSnapshot(NOW);
+  assert.equal(r.grade, null, 'five samples is not a tail');
+  assert.equal(r.warmingUp, true);
+  assert.equal(r.need, 20);
+});
+
 test('any real packet loss outranks good latency', () => {
   // Fast when it answers, but one in ten probes got nothing. A dropped request
   // is a poll that saw no board.
