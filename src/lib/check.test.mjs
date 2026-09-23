@@ -616,6 +616,73 @@ test('economy: a hot cycle reuses a recent held snapshot instead of re-reading i
   assert.equal(calls.held, afterFirst, 'the next two cycles reused the snapshot, spending nothing on it');
 });
 
+// --- 2026-09-23: the held read must never sit in front of a claim ---------
+// Measured over 274 board sightings: listMs p50 552ms, claimMs p50 505ms,
+// heldMs p50 1949ms. Measured over 73 board episodes, a board survives about
+// 2833ms from first sighting (p25 2008ms), and that is an upper bound because
+// the listing keeps advertising tasks after they are taken. So the path costs
+// ~1.5s without the held read and ~3.4s with it, against a window of at most
+// ~2.8s. Blocking on it is the difference between racing and arriving late.
+
+test('a live board reuses a recent snapshot instead of blocking on the held read', async () => {
+  const ids = Array.from({ length: 6 }, (_, i) => U(700 + i));
+  const { page, calls } = countingPage({ claimableIds: ids, heldByProject: { [PID]: 2 } });
+
+  // First cycle establishes a snapshot.
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.ok(calls.held >= 1, 'the first cycle has no snapshot, so it must read');
+
+  // Age it past HELD_HOT_REFRESH_MS (15s) but inside the board ceiling (60s).
+  // This is the shape of every real drop: a board is entered with a snapshot at
+  // most HELD_REFRESH_MS old. Before this change that alone forced a blocking
+  // ~1949ms read between seeing the board and claiming it.
+  const { writeFile } = await import('node:fs/promises');
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  const proj = st.projects[PID];
+  assert.ok(proj && proj.held, 'expected a held snapshot to have been persisted');
+  proj.held.at = Date.now() - 30 * 1000;
+  await writeFile(STATE_PATH, JSON.stringify(st));
+
+  const before = calls.held;
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.equal(calls.held, before, 'a 30s-old snapshot with a board live must be reused, not re-read');
+});
+
+test('but a snapshot past the age ceiling is re-read even with a board live', async () => {
+  // The bound the adversarial review asked for. Two cases it closes:
+  //   - a snapshot restored from disk after a long restart (state.json persists
+  //     projects[].held, so "no snapshot" is not the same as "fresh process");
+  //   - a rework task that keeps the board non-empty and so suppresses the very
+  //     refresh that would reclassify it, permanently.
+  const ids = Array.from({ length: 6 }, (_, i) => U(750 + i));
+  const { page, calls } = countingPage({ claimableIds: ids, heldByProject: { [PID]: 2 } });
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+
+  const { writeFile } = await import('node:fs/promises');
+  const st = JSON.parse(await readFile(STATE_PATH, 'utf8'));
+  st.projects[PID].held.at = Date.now() - 10 * 60 * 1000; // ten minutes
+  await writeFile(STATE_PATH, JSON.stringify(st));
+
+  const before = calls.held;
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.ok(
+    calls.held > before,
+    'a 10-minute-old snapshot is not evidence of what we hold — it must be re-read despite the latency',
+  );
+});
+
+test('with no snapshot at all it still reads, because claiming blind is worse', async () => {
+  // The one case where blocking is correct: a fresh start knows nothing about
+  // what it holds, and posting for a task that is already ours wastes the post
+  // and can hand the same task back.
+  const { rm: rmf } = await import('node:fs/promises');
+  await rmf(STATE_PATH, { force: true });
+  const ids = Array.from({ length: 3 }, (_, i) => U(800 + i));
+  const { page, calls } = countingPage({ claimableIds: ids, heldByProject: { [PID]: 0 } });
+  await runCheck(page, config({ maxClaimsPerDay: 50 }), true);
+  assert.ok(calls.held >= 1, 'no snapshot means it must read before claiming');
+});
+
 // --- 2026-09-12: a stray 500 inside a volley ------------------------------
 // Live log: "volley of 6 - 0 won, 5 lost to other fellows" immediately followed
 // by "no claim (HTTP 500)". One flaky response outranked five confirmed

@@ -61,6 +61,13 @@ const HELD_HOT_REFRESH_MS = 15 * 1000;
 const PRE_DROP_WINDOW_MS = 9_000;
 const PRE_DROP_MIN_LEAD_MS = 1_500;
 const PRE_DROP_MAX_AGE_MS = 5_000;
+// How old a held snapshot may be and still be reused INSTEAD of a blocking read
+// while a board is on screen. Comfortably above HELD_REFRESH_MS (12s), so every
+// genuine drop takes the fast path — a board is entered with a snapshot at most
+// 12s old and lives about 2.8s. Its job is to bound the pathological cases: a
+// snapshot restored from disk after a long restart, and a rework task that
+// keeps the board permanently non-empty and so suppresses its own refresh.
+const HELD_BOARD_MAX_AGE_MS = 60 * 1000;
 const MAX_WINDOWS = 60; // availability windows kept for the dashboard's history
 
 // task.claimTask needs the fellow's profile id; learned once, off the critical path.
@@ -120,7 +127,51 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   const preDrop =
     toDrop != null && toDrop > PRE_DROP_MIN_LEAD_MS && toDrop < PRE_DROP_WINDOW_MS && heldAge > PRE_DROP_MAX_AGE_MS;
   const heldStale = preDrop || heldAge > (res.tasks.length > 0 ? HELD_HOT_REFRESH_MS : HELD_REFRESH_MS);
-  if (heldStale) {
+
+  // With a board on screen, NEVER block on the held read.
+  //
+  // Measured over 274 board sightings: listMs p50 552ms, claimMs p50 505ms,
+  // heldMs p50 1949ms. And measured over 73 board episodes, a board survives
+  // about 2833ms from our first sighting (p25 2008ms) - barely longer, and
+  // that figure is an upper bound, because the listing keeps advertising tasks
+  // after they are claimed.
+  //
+  // So the path costs ~1.5s without the held read and ~3.4s with it, against a
+  // window of at most ~2.8s. The held read is the single thing that turns a
+  // race we would win into one we arrive late for, and it fired on roughly a
+  // quarter of task-bearing polls - which matches the observed pattern of
+  // winning some and losing most with no clear reason.
+  //
+  // The cached snapshot below is already documented as good enough to pick
+  // targets and check the cap, and the portal is the real gate on the
+  // allowance either way. Refreshing while a board is live buys accuracy we do
+  // not need at the exact moment we cannot afford it. The pre-drop warm-up
+  // keeps the snapshot fresh for precisely this reason; this makes it
+  // unconditional rather than best-effort.
+  //
+  // But only up to an age ceiling, for two reasons an adversarial review of
+  // this change found:
+  //
+  //  1. A snapshot survives a restart - loadState() reads projects[].held
+  //     straight back off disk - so "no snapshot" is NOT the same as "fresh
+  //     process". Without a ceiling, the first poll after a restart that lands
+  //     on a live board would claim against an arbitrarily old id set.
+  //  2. A task bounced into rework is itself what keeps the board non-empty,
+  //     which is exactly the condition that suppresses the refresh. reworkIds
+  //     would stay empty, 'needs-fix' would never be returned, and the nag
+  //     would never fire. Self-sustaining: boards have stayed occupied for 311
+  //     consecutive polls.
+  //
+  // The ceiling costs nothing on a real drop. A board is entered with a
+  // snapshot at most HELD_REFRESH_MS (12s) old and lives ~2.8s, so the fast
+  // path still applies to every genuine race.
+  const boardLive = res.tasks.length > 0;
+  const haveSnapshot = Boolean(prev.held);
+  const snapshotUsable = haveSnapshot && heldAge < HELD_BOARD_MAX_AGE_MS;
+  // Nothing usable to fall back on: claiming blind to what we already hold
+  // risks posting for a task that is ours, which is worse than the latency.
+  const mustRead = !snapshotUsable;
+  if (mustRead || (heldStale && !boardLive)) {
     try {
       heldCount = await getClaimedCount(page, project.id);
       if (heldCount.activeCount != null) heldIds = new Set(heldCount.activeIds || []);
