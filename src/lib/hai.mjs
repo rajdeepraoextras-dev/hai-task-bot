@@ -186,13 +186,25 @@ export async function getClaimableTasks(page, projectId) {
       const timer = setTimeout(() => ctl.abort(), timeoutMs);
       let r;
       let text;
+      // Split the listing read into its three parts. On a 50-task board this
+      // call costs 1.7-3.3s against a ~450ms median on small ones, and the
+      // board is gone in about 2.8s - so this is the single largest cost on
+      // exactly the drops worth winning. Whether that is the server thinking,
+      // the body downloading, or JSON.parse chewing decides what to fix, and
+      // guessing has been wrong twice.
+      const mark = { fetchMs: 0, bodyMs: 0, parseMs: 0, bytes: 0 };
+      const m0 = Date.now();
       try {
         r = await fetch(`${base}/task.getAllClaimableTasksForFellow?batch=1&input=${input}`, {
           credentials: 'include',
           headers: { 'x-trpc-source': 'hai-task-bot' },
           signal: ctl.signal,
         });
+        mark.fetchMs = Date.now() - m0; // to response headers
+        const m1 = Date.now();
         text = await r.text();
+        mark.bodyMs = Date.now() - m1; // downloading the body
+        mark.bytes = text.length;
       } catch (e) {
         return { status: 0, hasClaimable: false, tasks: [], retryAfterSeconds: 0, raw: String(e).slice(0, 200) };
       } finally {
@@ -201,6 +213,7 @@ export async function getClaimableTasks(page, projectId) {
 
       let value;
       let retryAfterSeconds = 0;
+      const m2 = Date.now();
       try {
         const j = JSON.parse(text)?.[0];
         value = j?.result?.data?.json;
@@ -209,10 +222,12 @@ export async function getClaimableTasks(page, projectId) {
         /* leave value undefined */
       }
       const tasks = Array.isArray(value?.tasks) ? value.tasks : [];
+      mark.parseMs = Date.now() - m2;
       return {
         status: r.status,
         hasClaimable: tasks.length > 0,
         tasks,
+        mark,
         retryAfterSeconds,
         raw: r.status === 200 ? undefined : `${r.status} ${text}`.slice(0, 400),
       };

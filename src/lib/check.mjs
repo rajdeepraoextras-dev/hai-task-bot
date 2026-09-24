@@ -224,6 +224,13 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       ? {
           listMs: tm.list ? tm.list.netMs : null,
           listWaitMs: tm.list && tm.list.waitMs > 5 ? tm.list.waitMs : undefined,
+          // Where the listing read actually spends its time. Only on a
+          // non-empty board, which is the only time it matters and keeps the
+          // idle log unchanged. fetch = to response headers (server thinking),
+          // body = downloading it, parse = JSON.parse + map.
+          listBreak: res.mark
+            ? `${res.mark.fetchMs}/${res.mark.bodyMs}/${res.mark.parseMs}ms ${Math.round(res.mark.bytes / 1024)}kb`
+            : undefined,
           heldMs: tm.held && Date.now() - tm.held.at < 5000 ? tm.held.netMs : undefined,
           claimMs: tm.claim && Date.now() - tm.claim.at < 5000 ? tm.claim.netMs : undefined,
         }
