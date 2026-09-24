@@ -11,6 +11,7 @@ import { claimTuning, peakClaimsInWindow } from './claim.mjs';
 import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './census.mjs';
 import { runtimeSnapshot } from './runtime.mjs';
 import { netSnapshot, startNetcheck } from './netcheck.mjs';
+import { publishStatus, pagesConfigured } from './pages.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
 // allowance, and coupling it to the claimer's internals meant a change there
@@ -647,6 +648,52 @@ button{margin-top:12px;width:100%;padding:11px;border:0;border-radius:10px;backg
  *
  * Non-blocking; never throws. Returns the server, or null if disabled.
  */
+// Snapshot the status to GitHub Pages on a timer, so the dashboard has
+// something to render when the tunnel is not answering.
+//
+// The tunnel is the weakest link here: over one run it flapped 22 times that
+// self-rescued before the recycle threshold and 11 times that recycled. While
+// it is flapping roughly one request in five hangs outright, which the user
+// sees as a completely blank page even though the bot is polling normally.
+//
+// Cadence is a compromise. Each publish is two GitHub API calls, so 60s costs
+// ~120/hour against a 5000/hour quota - negligible. The real constraint is the
+// SECONDARY rate limit, which is about burst and repetition rather than volume
+// and which this account has tripped once already; repeatedly rewriting one
+// file is exactly the shape that triggers it. Hence a minute, not seconds, and
+// a hard backoff whenever GitHub pushes back.
+const STATUS_PUBLISH_MS = 60_000;
+const STATUS_BACKOFF_MS = 10 * 60_000;
+let statusTimer = null;
+let statusMutedUntil = 0;
+let statusLoggedFail = 0;
+
+export function startStatusPublish(config) {
+  if (statusTimer || !pagesConfigured(config)) return null;
+  const tick = async () => {
+    if (Date.now() < statusMutedUntil) return;
+    try {
+      const res = await publishStatus(config, await buildStatus(config));
+      if (!res.ok && !res.skipped) {
+        // Back right off: a failing publish on a timer is how a secondary
+        // rate limit turns into a sustained one.
+        statusMutedUntil = Date.now() + STATUS_BACKOFF_MS;
+        if (Date.now() - statusLoggedFail > 60 * 60_000) {
+          statusLoggedFail = Date.now();
+          log(`pages: status snapshot failed (${res.error}) — backing off ${STATUS_BACKOFF_MS / 60000}min`);
+        }
+      }
+    } catch {
+      statusMutedUntil = Date.now() + STATUS_BACKOFF_MS;
+    }
+  };
+  statusTimer = setInterval(() => { tick().catch(() => {}); }, STATUS_PUBLISH_MS);
+  if (statusTimer.unref) statusTimer.unref();
+  tick().catch(() => {});
+  log(`pages: publishing a status snapshot every ${STATUS_PUBLISH_MS / 1000}s`);
+  return { stop() { clearInterval(statusTimer); statusTimer = null; } };
+}
+
 export function startDashboard(config) {
   const port = config?.dashboardPort ?? 7878;
   if (!port) return null;
@@ -654,6 +701,7 @@ export function startDashboard(config) {
   const token = config?.dashboardToken || '';
   const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   startNetcheck(); // own timer, neutral endpoint, never touches the portal budget
+  startStatusPublish(config); // snapshot to Pages so a flaky tunnel cannot blank the dashboard
   const allowOrigins = Array.isArray(config?.dashboardAllowOrigins) ? config.dashboardAllowOrigins : [];
 
   if (!loopback && !token) {

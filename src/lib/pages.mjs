@@ -15,6 +15,16 @@ import { log } from './log.mjs';
 const API = 'https://api.github.com';
 export const ENDPOINT_FILE = 'endpoint.json';
 export const PAGE_FILE = 'index.html';
+// A periodic snapshot of /api/status, published next to the page so the
+// dashboard can render WITHOUT reaching the bot at all.
+//
+// The tunnel is the least reliable thing in this system: across one run it
+// flapped 22 times that self-rescued on the third probe (so no recycle ever
+// fired) and 11 times that did recycle. During a flap roughly one request in
+// five simply hangs, which shows up as a completely blank dashboard even
+// though the bot is polling normally at 28/min. This file is the fallback:
+// stale by up to a minute or two, but always there.
+export const STATUS_FILE = 'status.json';
 
 function headers(tok) {
   return {
@@ -118,6 +128,56 @@ export async function publishPage(config, html) {
     log(`pages: ${PAGE_FILE} publish failed: ${String(e.message || e)}`);
     return { ok: false, error: String(e.message || e) };
   }
+}
+
+/**
+ * Publish an arbitrary JSON file into the Pages repo. Shared by the endpoint
+ * and status publishers so the sha-race handling lives in one place.
+ */
+async function publishJson(config, file, body, message) {
+  if (!pagesConfigured(config)) return { ok: false, skipped: 'pages.repo not set' };
+  const tok = await ghToken(config);
+  if (!tok) return { ok: false, error: 'no token' };
+  const { repo, branch } = config.pages;
+
+  const getSha = async () => {
+    const r = await fetch(`${API}/repos/${repo}/contents/${file}?ref=${encodeURIComponent(branch)}`, {
+      headers: headers(tok),
+    });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`GitHub ${r.status}`);
+    return (await r.json()).sha || null;
+  };
+  const put = (sha) =>
+    fetch(`${API}/repos/${repo}/contents/${file}`, {
+      method: 'PUT',
+      headers: headers(tok),
+      body: JSON.stringify({
+        message,
+        content: Buffer.from(body).toString('base64'),
+        branch,
+        ...(sha ? { sha } : {}),
+      }),
+    });
+
+  try {
+    let r = await put(await getSha());
+    if (r.status === 409 || r.status === 422) r = await put(await getSha()); // sha race
+    if (!r.ok) return { ok: false, error: String(r.status), detail: (await r.text()).slice(0, 160) };
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e).slice(0, 200) };
+  }
+}
+
+/**
+ * Publish the status snapshot. Deliberately quiet: this runs on a timer, so
+ * logging every success would bury the log, and logging every failure would
+ * bury it during a GitHub outage. The caller decides what to say.
+ */
+export async function publishStatus(config, status) {
+  const body = JSON.stringify({ ...status, publishedAt: new Date().toISOString() }, null, 2) + '\n';
+  return publishJson(config, STATUS_FILE, body, 'Status snapshot');
 }
 
 export async function publishEndpoint(config, url) {

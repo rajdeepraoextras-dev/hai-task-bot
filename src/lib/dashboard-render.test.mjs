@@ -247,6 +247,9 @@ test('a rotated tunnel is recovered without a hard refresh', async () => {
     if (url.includes('endpoint.json')) {
       return { ok: true, status: 200, json: async () => ({ url: served }), text: async () => '' };
     }
+    // No published snapshot in this case, so the rotation path is tested on its
+    // own rather than being masked by the status.json fallback.
+    if (url.includes('status.json')) return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
     if (url.startsWith(DEAD)) throw new TypeError('Failed to fetch'); // 530, tunnel gone
     return respond(url);
   };
@@ -272,6 +275,42 @@ test('a rotated tunnel is recovered without a hard refresh', async () => {
     calls.filter((u) => u.includes('endpoint.json')).length >= 2,
     'endpoint.json must be re-read, not resolved once and trusted forever',
   );
+});
+
+test('a dead tunnel falls back to the published snapshot instead of going blank', async () => {
+  // The tunnel is the least reliable part of the system: over one run it
+  // flapped 22 times that self-rescued before the recycle threshold and 11
+  // that recycled, and while flapping roughly one request in five hangs
+  // outright. The user saw a completely blank dashboard while the bot was
+  // polling normally at 28/min. Stale data beats no data.
+  const DEAD = 'https://dead-tunnel.example';
+  let snapshotAsked = 0;
+  const net = (url, respond) => {
+    if (url.includes('endpoint.json')) {
+      return { ok: true, status: 200, json: async () => ({ url: DEAD }), text: async () => '' };
+    }
+    if (url.includes('status.json')) {
+      snapshotAsked += 1;
+      const now = Date.UTC(2026, 8, 21, 14, 0);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ...payload(now), publishedAt: new Date(now - 45_000).toISOString() }),
+        text: async () => '',
+      };
+    }
+    throw new TypeError('Failed to fetch'); // the tunnel answers nothing at all
+  };
+
+  const { tick, els } = runPage('static', undefined, net);
+  await tick();
+
+  assert.ok(snapshotAsked > 0, 'it must actually ask for the published snapshot');
+  assert.ok(String(els.get('race').innerHTML).length > 0, 'panels must render from the snapshot');
+  // And it must NOT claim to be live.
+  const txt = String(els.get('pilltxt').textContent);
+  assert.match(txt, /snapshot/i, `expected the header to say snapshot, got "${txt}"`);
+  assert.doesNotMatch(txt, /^running$/, 'a snapshot must never read as a live connection');
 });
 
 test('the network card grades the link, and never shows green without data', async () => {
