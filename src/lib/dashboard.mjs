@@ -439,7 +439,15 @@ export async function buildStatus(config) {
   const listMs = [];
   const listWaitMs = [];
   const claimMs = [];
-  const health = { polls: 0, errors: 0, rateLimited: 0, claims: 0, restarts: 0, notifies: 0 };
+  // pollsFailed is counted separately from `errors` on purpose.
+  //
+  // On 2026-09-24 a thunderstorm made the wifi drop repeatedly. The bot kept
+  // polling at a full 28/min and kept writing a log line for every poll, but
+  // every one came back `"Project Dynamo":"error 0"` from a `Failed to fetch`.
+  // Three separate health checks counted poll LINES, saw 28/min, and reported
+  // the bot healthy while it was blind for 40 minutes. Counting lines is not
+  // counting polls: what matters is how many of them came back with a board.
+  const health = { polls: 0, pollsFailed: 0, errors: 0, rateLimited: 0, claims: 0, restarts: 0, notifies: 0 };
   const hourAgo = now - 3600 * 1000;
   for (const line of lines) {
     const m = LINE_RE.exec(line);
@@ -464,7 +472,13 @@ export async function buildStatus(config) {
       if (cm) claimMs.push(Number(cm[1]));
     }
     if (t < hourAgo) continue;
-    if (kind === 'poll') health.polls += 1;
+    if (kind === 'poll') {
+      health.polls += 1;
+      // The poll ran, reached the portal and got nothing usable back. This is
+      // what a flaky link looks like from in here, and it is invisible if you
+      // only count that a poll happened.
+      if (/"error \d+"|"error":\s*\d+/.test(m[2])) health.pollsFailed += 1;
+    }
     else if (kind === 'error') health.errors += 1;
     else if (kind === 'ratelimit') health.rateLimited += 1;
     else if (kind === 'claim') health.claims += 1;
@@ -480,6 +494,10 @@ export async function buildStatus(config) {
   }
   gaps.sort((a, b) => a - b);
   health.medianPollGapSec = gaps.length ? Math.round(gaps[Math.floor(gaps.length / 2)] / 100) / 10 : null;
+  health.pollsOk = health.polls - health.pollsFailed;
+  health.pollFailPct = health.polls ? Math.round((health.pollsFailed / health.polls) * 1000) / 10 : 0;
+  // Blind means: polling, authenticated, and seeing nothing anyway.
+  health.blind = health.polls >= 20 && health.pollFailPct >= 50;
   health.windowLabel = 'last hour';
   health.budget = requestBudget(); // portal requests used in the trailing minute
   out.health = health;
