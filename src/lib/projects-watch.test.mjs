@@ -155,6 +155,29 @@ test('the sweep never writes to state.json', async () => {
   assert.doesNotMatch(sweep, /saveState\(/, 'it must never write state.json');
 });
 
+test('response bodies are read BEFORE the page closes', async () => {
+  // The bug: page.on('response', async ...) fires when headers arrive, so the
+  // handler was still reading the body when the finally-block closed the page,
+  // and a closed page aborts the read. The first sweep found six projects and
+  // the very next one found none, purely from that race.
+  const { readFile: rf } = await import('node:fs/promises');
+  const src = await rf(new URL('./projects-watch.mjs', import.meta.url), 'utf8');
+
+  assert.doesNotMatch(
+    src,
+    /page\.on\('response', async /,
+    'the handler must NOT be async — its body read would outlive the page',
+  );
+  assert.match(src, /pending\.push\(/, 'body reads are collected');
+  assert.match(src, /await Promise\.allSettled\(pending\)/, 'and awaited before the page closes');
+
+  // And the await must come before the close, not after.
+  assert.ok(
+    src.indexOf('Promise.allSettled(pending)') < src.indexOf('page?.close()'),
+    'the awaited reads must precede the close',
+  );
+});
+
 test('the sweep is wired in, on its own page and timer', async () => {
   // It must not borrow the poll loop's page: page.evaluate is how every API
   // call is made, and navigating that page out from under a poll breaks it.

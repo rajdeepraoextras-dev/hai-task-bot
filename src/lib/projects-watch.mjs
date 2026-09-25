@@ -42,6 +42,9 @@ const PROJECTS_PATH = join(DATA_DIR, 'projects.json');
 export const WATCH_EVERY_MS = 15 * 60 * 1000;
 const NAV_TIMEOUT_MS = 45_000;
 const SETTLE_MS = 6_000;
+// The project list can land after networkidle; a short extra wait costs
+// nothing on a timer that runs four times an hour.
+const AFTER_IDLE_MS = 2_500;
 
 /** A uuid, the shape every project id in this portal has. */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -85,23 +88,34 @@ export async function discoverProjects(context) {
   try {
     page = await context.newPage();
 
-    page.on('response', async (res) => {
+    // Body reads are collected as promises rather than awaited inside the
+    // handler. Playwright fires 'response' as soon as the headers arrive, so an
+    // `async` handler is still reading the body when the page closes - and a
+    // closed page aborts the read. The first sweep found six projects and the
+    // second found none, purely because of that race.
+    const pending = [];
+    page.on('response', (res) => {
       const url = res.url();
       if (!/\/api\/trpc\//.test(url)) return;
       // Remember the procedure names so the endpoint can be called directly
       // once we know which one carries the list.
       const proc = decodeURIComponent(url.split('/api/trpc/')[1] || '').split('?')[0];
       if (proc && !endpoints.includes(proc)) endpoints.push(proc);
-      try {
-        const body = await res.json();
-        harvestProjects(body, found);
-      } catch {
-        /* not json, or already consumed - nothing to learn here */
-      }
+      pending.push(
+        res
+          .json()
+          .then((body) => harvestProjects(body, found))
+          .catch(() => {}),
+      );
     });
 
     await page.goto(PROJECTS_URL, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
     await page.waitForLoadState('networkidle', { timeout: SETTLE_MS }).catch(() => {});
+    // The list may arrive after networkidle settles, and on a warm load the SPA
+    // may not refetch at all - so give it a moment either way.
+    await page.waitForTimeout(AFTER_IDLE_MS).catch(() => {});
+    // Every body read must finish BEFORE the page closes.
+    await Promise.allSettled(pending);
 
     if (found.size) {
       return { ok: true, projects: [...found].map(([id, name]) => ({ id, name })), via: 'trpc', endpoints };
