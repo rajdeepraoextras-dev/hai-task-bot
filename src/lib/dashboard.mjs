@@ -12,6 +12,7 @@ import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './cens
 import { runtimeSnapshot } from './runtime.mjs';
 import { netSnapshot, startNetcheck } from './netcheck.mjs';
 import { statusOf } from './project-status.mjs';
+import { loadProjects, projectsSnapshot } from './projects-watch.mjs';
 import { publishStatus, pagesConfigured } from './pages.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
@@ -602,11 +603,24 @@ export async function buildStatus(config) {
   // What the portal says about the project itself. PROJECT_PAUSED keeps tasks
   // listed while refusing every claim, so without this a paused project looks
   // exactly like an unlucky day.
-  out.projectStatus = (config?.projects || []).map((p) => ({
-    id: p.id,
-    name: p.name,
-    ...statusOf(state, p.id, now),
-  }));
+  //
+  // Every project the sweep has ever seen, not just the configured ones. Four
+  // projects on this account had never been looked at, and with the card
+  // driven off config.projects they were invisible - the dashboard showed one
+  // paused project and gave no hint the others existed.
+  const cfgIds = (config?.projects || []).map((p) => p.id);
+  const cfgNames = new Map((config?.projects || []).map((p) => [p.id, p.name]));
+  const discovered = projectsSnapshot(await loadProjects(), cfgIds, now);
+  const byId = new Map();
+  for (const p of discovered.projects) {
+    byId.set(p.id, { id: p.id, name: p.name, configured: p.configured, firstSeen: p.firstSeen, ...statusOf(state, p.id, now) });
+  }
+  // A configured project the sweep has not seen still belongs on the list.
+  for (const id of cfgIds) {
+    if (!byId.has(id)) byId.set(id, { id, name: cfgNames.get(id) || id.slice(0, 8), configured: true, ...statusOf(state, id, now) });
+  }
+  out.projectStatus = [...byId.values()].sort((a, b) => Number(b.configured) - Number(a.configured));
+  out.projectSweep = { sweptAt: discovered.sweptAt, sweptAgoSec: discovered.sweptAgoSec, count: discovered.count };
 
   return out;
 }
