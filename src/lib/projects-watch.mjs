@@ -19,9 +19,22 @@
 //   2. The poll loop owns the page. page.evaluate is how every API call is
 //      made, so navigating that page out from under a poll would break it.
 //      This uses its own page in the same context, on its own timer.
+import { readFile, writeFile, rename } from 'node:fs/promises';
+import { join } from 'node:path';
+import { DATA_DIR } from './paths.mjs';
 import { log } from './log.mjs';
 
 const PROJECTS_URL = 'https://ai.joinhandshake.com/fellow/projects';
+
+// Its OWN file, deliberately not state.json.
+//
+// The first version folded this into state and lost every write. The poll loop
+// holds state in memory for the whole cycle and saves its own copy; the sweep
+// runs on a separate timer, so load-modify-save from the sweep is clobbered by
+// the next poll save moments later. knownProjects simply never persisted,
+// which would have re-alerted for the same six projects every 15 minutes -
+// muted inside a day, and the real alert lost with it.
+const PROJECTS_PATH = join(DATA_DIR, 'projects.json');
 
 // Cheap enough to leave running forever: four page loads an hour, on a page
 // nothing else is using. An invite is not a race - noticing inside a quarter of
@@ -123,30 +136,51 @@ export async function discoverProjects(context) {
  * "New" means an id never seen before, not merely one missing from config -
  * otherwise every sweep would re-alert for the same project forever.
  */
-export function noteProjects(state, result, nowMs = Date.now()) {
-  state.knownProjects = state.knownProjects || {};
+export function noteProjects(store, result, nowMs = Date.now()) {
+  store.known = store.known || {};
   const fresh = [];
   for (const p of result.projects || []) {
-    if (!state.knownProjects[p.id]) {
-      state.knownProjects[p.id] = { name: p.name, firstSeen: nowMs };
+    if (!store.known[p.id]) {
+      store.known[p.id] = { name: p.name, firstSeen: nowMs };
       fresh.push(p);
-    } else if (p.name && state.knownProjects[p.id].name !== p.name) {
-      state.knownProjects[p.id].name = p.name;
+    } else if (p.name && store.known[p.id].name !== p.name) {
+      store.known[p.id].name = p.name;
     }
   }
-  state.projectsSweptAt = nowMs;
-  state.projectsSeenCount = (result.projects || []).length;
+  store.sweptAt = nowMs;
+  store.count = (result.projects || []).length;
   return fresh;
 }
 
+/** Never throws: a missing or corrupt file is simply "nothing known yet". */
+export async function loadProjects() {
+  try {
+    const o = JSON.parse(await readFile(PROJECTS_PATH, 'utf8'));
+    return o && typeof o === 'object' ? { known: o.known || {}, sweptAt: o.sweptAt || 0, count: o.count ?? null } : { known: {} };
+  } catch {
+    return { known: {} };
+  }
+}
+
+/** Temp file then rename, so a reader never sees a half-written list. */
+export async function saveProjects(store) {
+  try {
+    const tmp = PROJECTS_PATH + '.tmp';
+    await writeFile(tmp, JSON.stringify(store, null, 2) + '\n');
+    await rename(tmp, PROJECTS_PATH);
+  } catch (e) {
+    log(`projects: could not persist the project list (${String(e?.message || e).slice(0, 120)})`);
+  }
+}
+
 /** What the dashboard shows. */
-export function projectsSnapshot(state, configuredIds = [], nowMs = Date.now()) {
-  const known = state?.knownProjects || {};
+export function projectsSnapshot(store, configuredIds = [], nowMs = Date.now()) {
+  const known = store?.known || {};
   const cfg = new Set(configuredIds);
   return {
-    sweptAt: state?.projectsSweptAt || null,
-    sweptAgoSec: state?.projectsSweptAt ? Math.round((nowMs - state.projectsSweptAt) / 1000) : null,
-    count: state?.projectsSeenCount ?? null,
+    sweptAt: store?.sweptAt || null,
+    sweptAgoSec: store?.sweptAt ? Math.round((nowMs - store.sweptAt) / 1000) : null,
+    count: store?.count ?? null,
     projects: Object.entries(known).map(([id, v]) => ({
       id,
       name: v.name,

@@ -8,7 +8,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const { harvestProjects, noteProjects, projectsSnapshot, WATCH_EVERY_MS } =
+import os from 'node:os';
+import path from 'node:path';
+import { mkdtemp, readFile } from 'node:fs/promises';
+const dir = await mkdtemp(path.join(os.tmpdir(), 'projwatch-'));
+process.env.HAI_BOT_DATA_DIR = dir;
+
+const { harvestProjects, noteProjects, projectsSnapshot, loadProjects, saveProjects, WATCH_EVERY_MS } =
   await import('./projects-watch.mjs');
 
 const DYNAMO = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
@@ -115,6 +121,38 @@ test('state survives a restart, so a known project stays known', () => {
     [],
     'a restart must not re-alert for every project already on the account',
   );
+});
+
+test('THE bug: the list persists in its own file, not state.json', async () => {
+  // The first version folded this into state.json and lost every write. The
+  // poll loop holds state in memory for a whole cycle and saves its own copy,
+  // so a load-modify-save from the sweep timer is clobbered moments later.
+  // knownProjects never persisted, and the same six projects would have
+  // re-alerted every 15 minutes until the alert was muted.
+  const store = await loadProjects();
+  assert.deepEqual(store.known, {}, 'a fresh install knows nothing');
+
+  noteProjects(store, { projects: [{ id: DYNAMO, name: 'Project Dynamo' }] }, NOW);
+  await saveProjects(store);
+
+  const reloaded = await loadProjects();
+  assert.equal(reloaded.known[DYNAMO]?.name, 'Project Dynamo', 'it must survive a reload');
+  assert.deepEqual(
+    noteProjects(reloaded, { projects: [{ id: DYNAMO, name: 'Project Dynamo' }] }, NOW + WATCH_EVERY_MS),
+    [],
+    'and therefore must NOT re-alert on the next sweep',
+  );
+});
+
+test('the sweep never writes to state.json', async () => {
+  // Wiring: the whole point of the dedicated file is that this timer and the
+  // poll loop never write the same file.
+  const { readFile: rf } = await import('node:fs/promises');
+  const src = await rf(new URL('../watch.mjs', import.meta.url), 'utf8');
+  const sweep = src.slice(src.indexOf('const sweepProjects'), src.indexOf('sweepProjects().catch'));
+  assert.match(sweep, /await loadProjects\(\)/, 'it loads its own store');
+  assert.match(sweep, /await saveProjects\(store\)/, 'and saves its own store');
+  assert.doesNotMatch(sweep, /saveState\(/, 'it must never write state.json');
 });
 
 test('the sweep is wired in, on its own page and timer', async () => {

@@ -11,8 +11,7 @@ import { startDashboard } from './lib/dashboard.mjs';
 import { startTunnel } from './lib/tunnel.mjs';
 import { log } from './lib/log.mjs';
 import { planGap } from './lib/strike.mjs';
-import { discoverProjects, noteProjects, WATCH_EVERY_MS } from './lib/projects-watch.mjs';
-import { loadState, saveState } from './lib/state.mjs';
+import { discoverProjects, noteProjects, loadProjects, saveProjects, WATCH_EVERY_MS } from './lib/projects-watch.mjs';
 import { loudClaimAlert } from './lib/claim.mjs';
 import { describeSchedule, nextDropAt, msToNearestDrop } from './lib/schedule.mjs';
 import { pathToFileURL } from 'node:url';
@@ -43,9 +42,13 @@ const run = async () => {
       await log(`projects: sweep failed (${res.error}) — will retry`);
       return;
     }
-    const st = await loadState();
-    const fresh = noteProjects(st, res, Date.now());
-    await saveState(st).catch(() => {});
+    // Its own file, NOT state.json. The poll loop holds state in memory for a
+    // whole cycle and writes its own copy, so a load-modify-save from this
+    // timer is clobbered moments later - which is exactly what happened on the
+    // first run, and would have re-alerted for the same projects every sweep.
+    const store = await loadProjects();
+    const fresh = noteProjects(store, res, Date.now());
+    await saveProjects(store);
     if (fresh.length) {
       const names = fresh.map((p) => `${p.name} (${p.id.slice(0, 8)})`).join(', ');
       await log(`projects: NEW project(s) on this account — ${names} [found via ${res.via}]`);
