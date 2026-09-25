@@ -107,7 +107,7 @@ const deadIds = new Map();
  * Neither is awaited: the claim is already won, and a notification must never
  * sit in front of the next cycle.
  */
-function loudClaimAlert(config, title, message, url) {
+export function loudClaimAlert(config, title, message, url) {
   if (config.telegramClaimChatId) {
     sendTelegram(
       config,

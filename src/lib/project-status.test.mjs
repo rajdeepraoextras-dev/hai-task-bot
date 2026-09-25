@@ -99,6 +99,35 @@ test('an unknown project is not reported as paused', () => {
   assert.equal(s.known, false);
 });
 
+test('a resume raises a LOUD alert, not just a log line', async () => {
+  // The pause message is informational - Telegram is fine. The RESUME is the
+  // one worth waking for: tasks became claimable again at that instant, and
+  // the point of noticing early is being there for the first drop after it.
+  // So it goes through the same fan-out as a claim, which includes Pushover -
+  // the only channel that beats a silenced phone.
+  const { readFile } = await import('node:fs/promises');
+  const check = await readFile(new URL('./check.mjs', import.meta.url), 'utf8');
+
+  assert.match(check, /loudClaimAlert\(/, 'a resume must use the loud path');
+  assert.match(check, /'Project resumed'/, 'with a clear title');
+  // It must fire ONLY on a real paused -> active transition, never on every
+  // successful claim, or it becomes noise and gets muted.
+  assert.match(
+    check,
+    /const wasPaused = !!state\.projectStatus\?\.\[project\.id\]\?\.paused;/,
+    'the transition must be captured BEFORE noteActive clears it',
+  );
+  assert.match(check, /if \(wasPaused\) \{/, 'and gated on it');
+
+  const claim = await readFile(new URL('./claim.mjs', import.meta.url), 'utf8');
+  assert.match(claim, /^export function loudClaimAlert\(/m, 'loudClaimAlert must be exported to be reused');
+  // And it must still reach both channels.
+  const start = claim.indexOf('export function loudClaimAlert');
+  const body = claim.slice(start, claim.indexOf('\n}', start));
+  assert.match(body, /telegramClaimChatId/);
+  assert.match(body, /pushoverAlert\(/);
+});
+
 test('the claim path is actually wired to this', async () => {
   // Wiring, not behaviour: if the detection is lost the bot silently goes back
   // to firing volleys into a 403.

@@ -12,7 +12,7 @@ import {
   getSelfProfileId,
   lastTimings,
 } from './hai.mjs';
-import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation } from './claim.mjs';
+import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation, loudClaimAlert } from './claim.mjs';
 import { claimAllowed, noteActive, statusOf, PAUSED_POLL_MS } from './project-status.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
 import { recordSighting, recordDropSize } from './census.mjs';
@@ -181,8 +181,26 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     // endpoint is taking claims again, so lift the pause immediately rather
     // than waiting for a win.
     if (gate.probe && claimResult !== 'project-paused') {
+      const wasPaused = !!state.projectStatus?.[project.id]?.paused;
       noteActive(state, project.id, Date.now());
       await saveState(state).catch(() => {});
+      if (wasPaused) {
+        // A resume is the one event worth waking up for. Tasks became
+        // claimable again the instant this probe came back, and the whole
+        // point of noticing early is being there for the first drop after it.
+        // Same fan-out as a claim: the claims-only Telegram chat if set, and
+        // Pushover, which is the only channel that beats a silenced phone.
+        loudClaimAlert(
+          config,
+          'Project resumed',
+          `${project.name} is accepting claims again. Claiming is back on and polling is back to full speed.`,
+          tasksPageUrl(project.id),
+        );
+        sendTelegram(
+          config,
+          `▶️ <b>${escapeHtml(project.name)}</b> has RESUMED — the portal is accepting claims again. Back to full-speed polling.`,
+        ).catch((e) => log('resume notify failed', String(e)));
+      }
     }
   }
 
