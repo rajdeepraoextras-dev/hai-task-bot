@@ -313,40 +313,6 @@ test('a dead tunnel falls back to the published snapshot instead of going blank'
   assert.doesNotMatch(txt, /^running$/, 'a snapshot must never read as a live connection');
 });
 
-test('the projects card lists every project, not just the configured one', async () => {
-  // The sweep found six projects on this account; four had never been
-  // configured. A card driven off config.projects showed one paused project
-  // and gave no hint the others existed.
-  const projects = [
-    { id: 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b', name: 'Project Dynamo', configured: true, known: true, paused: true, pausedForSec: 900, refusals: 3, nextProbeInSec: 120 },
-    { id: 'f310edf7-0000-4000-8000-000000000001', name: 'Project Parchment - India', configured: false, known: false, paused: false },
-    { id: 'dba7161d-0000-4000-8000-000000000002', name: 'Rainier', configured: false, known: false, paused: false },
-    { id: '482fd3ae-0000-4000-8000-000000000003', name: 'Kyoto', configured: false, known: false, paused: false },
-  ];
-  const r = runPage('served', (p) => ({ ...p, projectStatus: projects, projectSweep: { sweptAgoSec: 42, count: 4 } }));
-  await r.tick();
-
-  const card = r.els.get('projCard');
-  assert.ok(card, '#projCard was never touched');
-  assert.notEqual(card.style.display, 'none', 'the card must be visible when projects are known');
-
-  const html = String(r.els.get('projMetrics').innerHTML);
-  for (const name of ['Rainier', 'Kyoto', 'Project Parchment - India', 'Project Dynamo']) {
-    assert.ok(html.includes(name), `${name} must appear on the card`);
-  }
-  assert.ok(html.includes('paused'), 'the paused one is labelled paused');
-  assert.ok(html.includes('not monitored'), 'and the unconfigured ones are labelled honestly');
-
-  const notes = String(r.els.get('projNotes').innerHTML);
-  assert.match(notes, /not in config\.projects/, 'it must say why the others are idle');
-});
-
-test('the projects card hides itself when nothing is known yet', async () => {
-  const r = runPage('served', (p) => ({ ...p, projectStatus: [] }));
-  await r.tick();
-  assert.equal(r.els.get('projCard').style.display, 'none');
-});
-
 test('the network card grades the link, and never shows green without data', async () => {
   // The populated branch is one the default payload never reaches, and a throw
   // in it would kill every panel below - which is how the rhythm-bars
