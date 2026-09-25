@@ -11,6 +11,7 @@ import { claimTuning, peakClaimsInWindow } from './claim.mjs';
 import { censusSummary, dropRhythm, forecastRemaining, tasksToday } from './census.mjs';
 import { runtimeSnapshot } from './runtime.mjs';
 import { netSnapshot, startNetcheck } from './netcheck.mjs';
+import { statusOf } from './project-status.mjs';
 import { publishStatus, pagesConfigured } from './pages.mjs';
 import { inferSchedule, nextDropAt, describeSchedule } from './schedule.mjs';
 // Defined here rather than imported from claim.mjs: the panel only reports the
@@ -597,6 +598,15 @@ export async function buildStatus(config) {
   // the poll log, because listMs only exists on a non-empty board and the
   // board is empty most of the time.
   out.net = netSnapshot(now);
+
+  // What the portal says about the project itself. PROJECT_PAUSED keeps tasks
+  // listed while refusing every claim, so without this a paused project looks
+  // exactly like an unlucky day.
+  out.projectStatus = (config?.projects || []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    ...statusOf(state, p.id, now),
+  }));
 
   return out;
 }

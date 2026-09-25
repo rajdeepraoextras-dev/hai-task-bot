@@ -1,0 +1,117 @@
+// A paused project must stop the bot, not speed it up.
+//
+// 2026-09-25: Project Dynamo was paused. The portal kept listing tasks - four
+// were on the board - but every claim returned
+//   HTTP 403 {"message":"PROJECT_PAUSED","code":-32003,"data":{"code":"FORBIDDEN"}}
+// The bot had no concept of this. A non-empty board made the cycle "hot", so it
+// came straight back, fired another volley of four, collected four more 403s
+// classified as "server error(s)", and would have done that indefinitely.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+const {
+  isPausedResponse,
+  notePaused,
+  noteActive,
+  statusOf,
+  claimAllowed,
+  PROBE_EVERY_MS,
+} = await import('./project-status.mjs');
+
+const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
+const NOW = 1_700_000_000_000;
+// The real response, verbatim from data/bot.log.
+const PAUSED = {
+  status: 403,
+  error: 'PROJECT_PAUSED',
+  raw: '[{"error":{"json":{"message":"PROJECT_PAUSED","code":-32003,"data":{"code":"FORBIDDEN","httpStatus":403}}}}]',
+};
+
+test('it recognises the portal saying PROJECT_PAUSED', () => {
+  assert.equal(isPausedResponse(PAUSED), true);
+  assert.equal(isPausedResponse({ status: 403, raw: 'PROJECT_PAUSED' }), true);
+});
+
+test('a bare 403 is NOT a paused project', () => {
+  // 403 also covers an expired session and permission problems. Treating those
+  // as "paused" would silently stop claiming for the wrong reason.
+  assert.equal(isPausedResponse({ status: 403, error: 'UNAUTHORIZED' }), false);
+  assert.equal(isPausedResponse({ status: 403, error: 'FORBIDDEN' }), false);
+  assert.equal(isPausedResponse({ status: 409, error: 'PROJECT_PAUSED' }), false, 'wrong status');
+  assert.equal(isPausedResponse(null), false);
+});
+
+test('claiming is allowed until the portal says otherwise', () => {
+  const st = {};
+  assert.deepEqual(claimAllowed(st, PID, NOW), { allowed: true, probe: false });
+});
+
+test('THE case: once paused, claiming stops', () => {
+  const st = {};
+  notePaused(st, PID, NOW);
+  const g = claimAllowed(st, PID, NOW + 1000);
+  assert.equal(g.allowed, false, 'a paused project must not be claimed against');
+  assert.equal(statusOf(st, PID, NOW + 1000).paused, true);
+});
+
+test('but it probes again later, so a resumed project is noticed', () => {
+  const st = {};
+  notePaused(st, PID, NOW);
+  assert.equal(claimAllowed(st, PID, NOW + PROBE_EVERY_MS - 1000).allowed, false);
+  const g = claimAllowed(st, PID, NOW + PROBE_EVERY_MS + 1000);
+  assert.equal(g.allowed, true, 'the probe must be allowed through');
+  assert.equal(g.probe, true, 'and be marked as a probe');
+});
+
+test('a successful probe lifts the pause immediately', () => {
+  const st = {};
+  notePaused(st, PID, NOW);
+  noteActive(st, PID, NOW + PROBE_EVERY_MS);
+  assert.equal(statusOf(st, PID, NOW).paused, false);
+  assert.deepEqual(claimAllowed(st, PID, NOW + PROBE_EVERY_MS + 1), { allowed: true, probe: false });
+});
+
+test('repeated refusals do not restart the paused-since clock', () => {
+  // The dashboard shows "paused for N min"; if every refusal reset `since` it
+  // would sit at zero forever and hide how long this has been going on.
+  const st = {};
+  notePaused(st, PID, NOW);
+  notePaused(st, PID, NOW + 60_000);
+  notePaused(st, PID, NOW + 120_000);
+  const s = statusOf(st, PID, NOW + 120_000);
+  assert.equal(s.pausedForSec, 120, 'measured from the FIRST refusal');
+  assert.equal(s.refusals, 3);
+});
+
+test('status survives a restart, because it lives in state', () => {
+  // The bot reloads state.json on boot. If the pause were in-memory only, every
+  // restart would resume hammering a paused project.
+  const st = {};
+  notePaused(st, PID, NOW);
+  const roundTripped = JSON.parse(JSON.stringify(st));
+  assert.equal(claimAllowed(roundTripped, PID, NOW + 1000).allowed, false);
+  assert.equal(statusOf(roundTripped, PID, NOW + 1000).paused, true);
+});
+
+test('an unknown project is not reported as paused', () => {
+  const s = statusOf({}, PID, NOW);
+  assert.equal(s.paused, false);
+  assert.equal(s.known, false);
+});
+
+test('the claim path is actually wired to this', async () => {
+  // Wiring, not behaviour: if the detection is lost the bot silently goes back
+  // to firing volleys into a 403.
+  const { readFile } = await import('node:fs/promises');
+  const claim = await readFile(new URL('./claim.mjs', import.meta.url), 'utf8');
+  // Match the whole guard, anchored. A loose /isPausedResponse\(res\)/ still
+  // matches `if (false && isPausedResponse(res))`, so it would pass against a
+  // disabled check - which is exactly what happened the first time this was
+  // written.
+  assert.match(claim, /^\s*if \(isPausedResponse\(res\)\) \{$/m, 'claim.mjs must detect it, un-negated');
+  assert.match(claim, /^\s*return 'project-paused';$/m, 'and report it distinctly');
+
+  const check = await readFile(new URL('./check.mjs', import.meta.url), 'utf8');
+  assert.match(check, /^\s*const gate = claimAllowed\(state, project\.id, Date\.now\(\)\);$/m, 'check.mjs must gate on it');
+  assert.match(check, /^\s*claimResult !== 'project-paused' &&$/m, 'and a paused project must never be hot');
+});

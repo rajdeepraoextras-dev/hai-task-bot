@@ -33,6 +33,7 @@ const run = async () => {
     await log('another bot instance holds the claim lock — this process is notify-only');
   }
 
+  let pausedFloorMs = 0; // raised while the portal reports the project paused
   let stopping = false;
   const stop = async (sig) => {
     if (stopping) return;
@@ -212,6 +213,10 @@ const run = async () => {
         continue;
       }
       hot = !!summary.hot;
+      // A paused project sets a floor on the gap. There is nothing to race for
+      // while every claim returns 403 PROJECT_PAUSED, so polling at 2s would
+      // spend the whole budget watching a board we cannot touch.
+      pausedFloorMs = Number(summary.minGapMs) || 0;
       if (summary.schedule) schedule = summary.schedule;
       // The schedule object is bulky and constant between drops; keep it out of
       // the per-cycle poll line.
@@ -279,7 +284,7 @@ const run = async () => {
     const plan = planGap({
       hot,
       schedule,
-      idleGapMs: config.pollIntervalSeconds * 1000,
+      idleGapMs: Math.max(config.pollIntervalSeconds * 1000, pausedFloorMs),
       strikePolling: config.autoClaim.strikePolling !== false,
       now,
     });

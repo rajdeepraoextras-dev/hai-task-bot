@@ -11,6 +11,7 @@ import {
 import { sendTelegram, escapeHtml } from './telegram.mjs';
 import { pushoverAlert } from './pushover.mjs';
 import { log } from './log.mjs';
+import { isPausedResponse, notePaused, noteActive } from './project-status.mjs';
 import { readPause } from './pause.mjs';
 
 const BLOCKED_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
@@ -935,6 +936,26 @@ export async function maybeAutoClaim({ page, config, project, state, allProjectI
   if (throttledCount > 0 || classifyClaimResult(res) === 'throttled') {
     log(`autoclaim: throttled on ${project.name} — ${throttledCount || 1}/${tried || 1} post(s) answered 429, nothing claimed`);
     return 'throttled';
+  }
+
+  // A paused project is NOT a transient failure, and it must not be treated as
+  // one. The portal keeps listing tasks while paused - four were on the board
+  // on 2026-09-25 - so the board stays hot, the loop comes straight back, and
+  // the bot fires volley after volley into a 403 that can never succeed. Record
+  // it, tell the user once, and let the caller stop claiming until a probe says
+  // otherwise.
+  if (isPausedResponse(res)) {
+    const first = !state.projectStatus?.[project.id]?.paused;
+    notePaused(state, project.id, nowMs);
+    await saveState(state).catch(() => {});
+    if (first) {
+      sendTelegram(
+        config,
+        `⏸ <b>${escapeHtml(project.name)}</b> is PAUSED by the portal.
+Tasks may still be listed, but every claim is refused with PROJECT_PAUSED. Claiming is stopped and polling slowed; the bot will check every 10 min and resume by itself.`,
+      ).catch((e) => log('paused notify failed', String(e)));
+    }
+    return 'project-paused';
   }
 
   // 5xx and transport failures are transient, and while the board is hot we come

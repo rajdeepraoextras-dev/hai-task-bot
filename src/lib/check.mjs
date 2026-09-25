@@ -13,6 +13,7 @@ import {
   lastTimings,
 } from './hai.mjs';
 import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation } from './claim.mjs';
+import { claimAllowed, noteActive, statusOf, PAUSED_POLL_MS } from './project-status.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
 import { recordSighting, recordDropSize } from './census.mjs';
 
@@ -155,8 +156,17 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
   if (res.tasks.length > 0) recordSighting(res.tasks, taskKey, Date.now());
 
   // Run auto-claim first — its verdict drives what (if anything) we notify.
+  //
+  // Unless the portal has told us the project is PAUSED. It keeps listing tasks
+  // while paused, so the board stays non-empty and every cycle would fire
+  // another volley into a guaranteed 403. Claim only when allowed, which for a
+  // paused project means once every PROBE_EVERY_MS - enough to notice the
+  // moment it resumes, cheap enough to leave running for days.
   let claimResult;
-  if (res.tasks.length > 0) {
+  const gate = claimAllowed(state, project.id, Date.now());
+  if (res.tasks.length > 0 && !gate.allowed) {
+    claimResult = 'project-paused';
+  } else if (res.tasks.length > 0) {
     claimResult = await maybeAutoClaim({
       page,
       config,
@@ -167,6 +177,13 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       claimableTaskIds: res.tasks.map(taskKey),
       preHeld: heldCount ? { [project.id]: heldCount } : undefined,
     });
+    // A probe that came back as anything other than "paused" proves the
+    // endpoint is taking claims again, so lift the pause immediately rather
+    // than waiting for a win.
+    if (gate.probe && claimResult !== 'project-paused') {
+      noteActive(state, project.id, Date.now());
+      await saveState(state).catch(() => {});
+    }
   }
 
   // "Hot": tasks are on the board and nothing structural is stopping us, so the
@@ -181,11 +198,19 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
     claimResult !== 'already-held' &&
     claimResult !== 'all-taken' &&
     claimResult !== 'paused' &&
+    // A paused PROJECT is the strongest possible reason not to be hot: the
+    // board stays full of tasks that cannot be claimed, so spinning on it
+    // burns the whole request budget for nothing.
+    claimResult !== 'project-paused' &&
     claimResult !== 'disabled' &&
     claimResult !== 'not-configured'
   ) {
     summary.hot = true;
   }
+  // Tell the watch loop and the dashboard what the portal says about this
+  // project, so a paused one is visible rather than looking like a quiet day.
+  summary.projectStatus = statusOf(state, project.id, Date.now());
+  if (summary.projectStatus.paused) summary.minGapMs = PAUSED_POLL_MS;
 
   const isAlreadyHeld = claimResult === 'already-held' || claimResult === 'needs-fix';
   // NOTE: 'already-held' / 'needs-fix' describe what the CLAIM ATTEMPT ran into
