@@ -54,6 +54,29 @@ export function notePaused(state, projectId, nowMs = Date.now()) {
   return state.projectStatus[projectId];
 }
 
+/**
+ * The ONLY claim outcomes that prove the portal answered a claim call.
+ *
+ * This is an allowlist because the first version was a denylist of one value -
+ * "anything that is not project-paused means it resumed". maybeAutoClaim has
+ * seventeen return values and most of them never reach the network:
+ * claimed-count-unavailable, all-taken, throttled, cooldown, rework-would-trap,
+ * blocked:*, dry-run. On 2026-09-26 at 06:14 a held-count read failed, the
+ * claim was never attempted, and "we never asked" was read as "it resumed" -
+ * loud Pushover alert, pause cleared, and five seconds later six more
+ * PROJECT_PAUSED refusals.
+ *
+ *   claimed    the server accepted a claim
+ *   refused    the portal applied its own rules to a real claim post
+ *   lost-race  another fellow got the task first - which only happens when
+ *              claims are being served
+ *
+ * Deliberately NOT here: 'throttled'. A 429 may be answered before the pause
+ * check runs, so it is not proof. Missing a resume costs one probe interval;
+ * a false resume costs a 6am alert and a volley into a guaranteed 403.
+ */
+export const PROVES_ACTIVE = new Set(['claimed', 'refused', 'lost-race']);
+
 /** Anything that proves the project is taking claims again. */
 export function noteActive(state, projectId, nowMs = Date.now()) {
   state.projectStatus = state.projectStatus || {};

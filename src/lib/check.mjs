@@ -13,7 +13,7 @@ import {
   lastTimings,
 } from './hai.mjs';
 import { maybeAutoClaim, maybeBlindClaim, resetVolleyAdaptation, loudClaimAlert } from './claim.mjs';
-import { claimAllowed, noteActive, statusOf, PAUSED_POLL_MS } from './project-status.mjs';
+import { claimAllowed, noteActive, statusOf, PAUSED_POLL_MS, PROVES_ACTIVE } from './project-status.mjs';
 import { recordDrop, inferSchedule, nextDropAt } from './schedule.mjs';
 import { recordSighting, recordDropSize } from './census.mjs';
 
@@ -177,10 +177,11 @@ async function checkProject(page, config, project, state, allProjectIds, locked,
       claimableTaskIds: res.tasks.map(taskKey),
       preHeld: heldCount ? { [project.id]: heldCount } : undefined,
     });
-    // A probe that came back as anything other than "paused" proves the
-    // endpoint is taking claims again, so lift the pause immediately rather
-    // than waiting for a win.
-    if (gate.probe && claimResult !== 'project-paused') {
+    // Lift the pause only when the portal actually ANSWERED a claim call.
+    // Most outcomes never reach the network, and treating those as proof is
+    // what fired a false resume alert at 06:14 on 2026-09-26 after a failed
+    // held-count read. See PROVES_ACTIVE.
+    if (gate.probe && PROVES_ACTIVE.has(claimResult)) {
       const wasPaused = !!state.projectStatus?.[project.id]?.paused;
       noteActive(state, project.id, Date.now());
       await saveState(state).catch(() => {});

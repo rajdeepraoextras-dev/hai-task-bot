@@ -16,6 +16,7 @@ const {
   statusOf,
   claimAllowed,
   PROBE_EVERY_MS,
+  PROVES_ACTIVE,
 } = await import('./project-status.mjs');
 
 const PID = 'a1d39753-ae51-41df-8c86-2b7e73c6bd6b';
@@ -126,6 +127,75 @@ test('a resume raises a LOUD alert, not just a log line', async () => {
   const body = claim.slice(start, claim.indexOf('\n}', start));
   assert.match(body, /telegramClaimChatId/);
   assert.match(body, /pushoverAlert\(/);
+});
+
+test('THE false alarm: a failed held-count read is not proof of a resume', () => {
+  // 2026-09-26 06:14, verbatim from data/bot.log:
+  //   06:14:10.356  autoclaim: a claimed-count read failed, not claiming [0]
+  //   06:14:10.570  project a1d39753: claiming works again after 1557 min paused
+  //   06:14:15.200  autoclaim: the portal said: "PROJECT_PAUSED" x6
+  // maybeAutoClaim bailed before ever posting a claim, so the portal said
+  // nothing - yet the gate read that as a resume and fired the loud alert.
+  assert.equal(
+    PROVES_ACTIVE.has('claimed-count-unavailable'),
+    false,
+    'the claim endpoint was never called, so this proves nothing',
+  );
+});
+
+test('no outcome that skips the network can lift a pause', () => {
+  // Every one of these returns before a claim is posted. The original gate was
+  // `claimResult !== 'project-paused'`, so all of them cleared the pause.
+  for (const local of [
+    'claimed-count-unavailable',
+    'all-taken',
+    'cooldown',
+    'rework-would-trap',
+    'dry-run',
+    'already-held',
+    'needs-fix',
+    'disabled',
+    'not-configured',
+    'blocked: local state unreadable',
+    'error',
+    'uncertain:0',
+    'throttled',
+  ]) {
+    assert.equal(PROVES_ACTIVE.has(local), false, `${local} must not count as a resume`);
+  }
+});
+
+test('but a real answer from the claim endpoint DOES lift it', () => {
+  // Otherwise the bot stays paused forever and the whole probe is pointless.
+  for (const answered of ['claimed', 'refused', 'lost-race']) {
+    assert.equal(PROVES_ACTIVE.has(answered), true, `${answered} is a real portal response`);
+  }
+});
+
+test('every allowlisted outcome is still a real return value in claim.mjs', async () => {
+  // The wedge this guards: rename 'lost-race' in claim.mjs and PROVES_ACTIVE
+  // silently stops matching, so a resumed project is never noticed and the bot
+  // sits paused indefinitely. A rename must break this test, loudly.
+  const { readFile } = await import('node:fs/promises');
+  const claim = await readFile(new URL('./claim.mjs', import.meta.url), 'utf8');
+  for (const v of PROVES_ACTIVE) {
+    assert.match(claim, new RegExp(`return '${v}';`), `claim.mjs no longer returns '${v}'`);
+  }
+});
+
+test('the resume gate is an allowlist, not a denylist', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const check = await readFile(new URL('./check.mjs', import.meta.url), 'utf8');
+  assert.match(
+    check,
+    /^\s*if \(gate\.probe && PROVES_ACTIVE\.has\(claimResult\)\) \{$/m,
+    'the gate must test membership, un-negated',
+  );
+  assert.doesNotMatch(
+    check,
+    /gate\.probe && claimResult !== 'project-paused'/,
+    'the denylist that caused the false alarm must be gone',
+  );
 });
 
 test('the claim path is actually wired to this', async () => {
